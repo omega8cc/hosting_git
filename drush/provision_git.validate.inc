@@ -91,6 +91,9 @@ function provision_git_own_files() {
       'modules/boa_site_control.ini',
       'modules/default.boa_site_control.ini',
       'modules/default.services.yml',
+      // The switch that opens local.settings.php for a day. The nightly run
+      // removes it, and in another copy it would open the file there.
+      'modules/local-allow.info',
       // Modules an upgrade set aside.
       'modules-d6d7-quarantine',
       'modules-preupgrade-quarantine',
