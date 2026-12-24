@@ -280,6 +280,17 @@ function hosting_git_pull_node_insert($node) {
 }
 
 /**
+ * Implements hook_node_delete().
+ */
+function hosting_git_pull_node_delete($node) {
+  if ($node->type == 'platform' || $node->type == 'site') {
+    db_delete('hosting_git_pull')
+      ->condition('nid', $node->nid)
+      ->execute();
+  }
+}
+
+/**
  * Implements hook_node_load().
  */
 function hosting_git_pull_node_load($nodes, $types) {
@@ -308,27 +319,34 @@ function _hosting_git_pull_node_load_defaults($node) {
  */
 function hosting_pull_queue($count) {
 
-  $result = db_query("SELECT nid FROM {hosting_git_pull} "
-          . "WHERE pull_method = :pull_method "
-          . "ORDER BY last_pull ASC",
-          array(':pull_method' => HOSTING_GIT_PULL_QUEUE));
-
-  while ($nid = $result->fetchField()) {
-
+  foreach (_hosting_git_pull_queue_nids() as $nid) {
     $args = array('reset_hard' => TRUE);
     hosting_add_task($nid, 'git-pull', $args);
   }
 }
 
 /**
+ * The sites and platforms to pull by the queue, the longest waiting first.
+ *
+ * A deleted one keeps its node for a while: a task queued for it could only
+ * fail, once a minute.
+ */
+function _hosting_git_pull_queue_nids() {
+  return db_query("SELECT g.nid FROM {hosting_git_pull} g
+                   INNER JOIN {node} n ON n.nid = g.nid
+                    LEFT JOIN {hosting_site} s ON s.vid = n.vid
+                    LEFT JOIN {hosting_platform} p ON p.vid = n.vid
+                        WHERE g.pull_method = :pull_method
+                          AND COALESCE(s.status, p.status) <> :deleted
+                     ORDER BY g.last_pull ASC",
+    array(':pull_method' => HOSTING_GIT_PULL_QUEUE, ':deleted' => HOSTING_SITE_DELETED))->fetchCol();
+}
+
+/**
  * Get a number of nodes that have their pull queue enabled.
  */
 function _hosting_git_pullqueue_get_nodes() {
-  $result = db_query("SELECT COUNT(*) FROM {hosting_git_pull} "
-          . "WHERE pull_method = :pull_method "
-          . "ORDER BY last_pull ASC ",
-          array(':pull_method' => HOSTING_GIT_PULL_QUEUE));
-  return $result->fetchField();
+  return count(_hosting_git_pull_queue_nids());
 }
 
 /**
