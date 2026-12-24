@@ -615,10 +615,11 @@ function _provision_git_is_patched($git_path, $file, $from) {
   // On a server with an older Drush 8 the package lies under a copy of Drush's
   // own, and the genuine one beside it.
   if (preg_match('#^((?:.*/)?vendor/psr)/log/#s', $file, $match) && function_exists('_provision_psr_log_detyped')) {
-    return _provision_psr_log_detyped($git_path . '/' . $match[1] . '/log') === TRUE && _provision_psr_log_detyped($git_path . '/' . $match[1] . '/._orig_log') === FALSE;
+    $root = d()->type == 'platform' ? d()->root : d()->platform->root;
+    return _provision_git_is_typed($root, 'core/lib/Drupal.php') && _provision_psr_log_detyped($git_path . '/' . $match[1] . '/log') === TRUE && _provision_psr_log_detyped($git_path . '/' . $match[1] . '/._orig_log') === FALSE;
   }
   $lines = _provision_git_patches_of($file);
-  if (!$lines || !is_readable($git_path . '/' . $file)) {
+  if (!$lines || !is_readable($git_path . '/' . $file) || !_provision_git_is_typed($git_path, $file)) {
     return FALSE;
   }
   $now = file($git_path . '/' . $file, FILE_IGNORE_NEW_LINES);
@@ -636,6 +637,34 @@ function _provision_git_is_patched($git_path, $file, $from) {
     }
   }
   return $changed > 0;
+}
+
+/**
+ * Whether a file belongs to code that has the types BOA takes out.
+ *
+ * Up to Drupal 9 and Symfony 4 the lines BOA puts in are the genuine ones, and
+ * the lock patches nothing there. The file beside it tells, which the lock never
+ * changes: StreamOutput.php for the console, the version for a file of core.
+ *
+ * @param $from
+ *   Where to read: NULL for the disk, or as for _provision_git_show().
+ */
+function _provision_git_is_typed($path, $file, $from = NULL) {
+  if (basename($file) === 'Output.php') {
+    $beside = dirname($file) . '/StreamOutput.php';
+    $sign = '#function doWrite\(string #';
+  }
+  else {
+    $beside = preg_replace('#(^|/)core/(?:lib|modules)/.*#s', '$1core/lib/Drupal.php', $file);
+    $sign = "#^\s*const VERSION = '[1-9][0-9]#";
+  }
+  if ($from !== NULL) {
+    $lines = _provision_git_show($path, $beside, $from);
+  }
+  else {
+    $lines = is_readable($path . '/' . $beside) ? file($path . '/' . $beside) : array();
+  }
+  return (bool) preg_grep($sign, $lines);
 }
 
 /**
@@ -676,7 +705,7 @@ function _provision_git_warn_patched($git_path) {
   $with = array();
   $files = $paths === '' ? array() : _provision_git_paths($git_path, 'git ls-files -z --' . $paths);
   foreach ($files ? $files : array() as $file) {
-    if (array_intersect(_provision_git_show($git_path, $file, ''), array_keys(_provision_git_patches_of($file)))) {
+    if (array_intersect(_provision_git_show($git_path, $file, ''), array_keys(_provision_git_patches_of($file))) && _provision_git_is_typed($git_path, $file, '')) {
       $with[$file] = $file;
     }
   }
