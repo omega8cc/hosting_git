@@ -580,8 +580,10 @@ function _provision_git_show_status($git_path) {
  * The part of a changed path that stays out of a commit, or an empty string.
  *
  * Beside the names of provision_git_own_files() these are the links Aegir and
- * BOA make, a site's alias next to its folder and services.yml, and Backdrop's
- * example.sites.php, which Verify copies from sites.php.
+ * BOA make, a site's alias next to its folder, services.yml and the js.php of
+ * the shared js module in the docroot, and Backdrop's example.sites.php, which
+ * Verify copies from sites.php. A services.yml or js.php that is a file, or a
+ * link inside the repository, is the owner's.
  */
 function _provision_git_held($git_path, $file, $folders) {
   $held = provision_git_held_part($file, $folders);
@@ -592,9 +594,11 @@ function _provision_git_held($git_path, $file, $folders) {
   if ($held === '' && is_link($git_path . '/' . $file)) {
     $target = (string) readlink($git_path . '/' . $file);
     foreach ($folders as $folder) {
+      // The docroot is the folder that holds "sites"; a site has none.
       $site = $folder === '' ? '' : preg_quote($folder, '#') . '/[^/]+/';
+      $shared = $folder === '' ? '' : '|' . preg_quote(substr($folder, 0, -strlen('sites')), '#') . 'js\.php';
       if (($folder !== '' && dirname($file) === $folder && strpos($target, '/') === FALSE)
-        || (strpos($target, '/') === 0 && preg_match('#^' . $site . 'services\.yml\z#', $file))) {
+        || (strpos($target, '/') === 0 && preg_match('#^(?:' . $site . 'services\.yml' . $shared . ')\z#', $file))) {
         return $file;
       }
     }
