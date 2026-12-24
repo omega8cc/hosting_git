@@ -36,7 +36,7 @@ function provision_git_drush_command() {
     'options' => array(
       'message' => 'Optional: The commit message to use. Defaults to a generated message.',
       'push' => 'Push the code after committing. Defaults to FALSE',
-      'files' => 'Optional: A list of files to commit.',
+      'files' => 'Optional: The files and folders to commit, as a JSON list or one path a line. Defaults to all new and changed files.',
       'name' => 'Optional: The name of the user to commit as.',
       'mail' => 'Optional: The email of the user to commit as.',
       'repo_path' => 'Optional: force a repository path. Defaults to the site or platform dir.',
@@ -222,19 +222,23 @@ function drush_provision_git_commit() {
  * Stage the new, changed and deleted files of a repository for a commit.
  *
  * Git lists them and each path is judged here before it is staged. What Aegir
- * or BOA writes in a site's folder stays out, whatever the repository's own
- * .gitignore says: a new file, one the repository tracks already, one that was
- * named, and one staged before this task.
+ * or BOA writes for a site or a platform stays out, whatever the repository's
+ * own .gitignore says: a new file, one the repository tracks already, one that
+ * was named, and one staged before this task. The folders of sites stay out
+ * the same way, see _provision_git_site_folders().
  *
  * @param string $git_path
  *   The top folder of the repository.
  * @param array $files
  *   The files and folders to commit, or none for all of them.
+ * @param bool $chosen
+ *   Whether a person chose the files: then it is an error when none of them
+ *   is there. A default that names nothing here only leaves nothing to commit.
  *
  * @return bool
  *   FALSE when an error was set and nothing is to be committed.
  */
-function _provision_git_stage($git_path, $files) {
+function _provision_git_stage($git_path, $files, $chosen = TRUE) {
   $folders = _provision_git_sites_in($git_path);
 
   $named = '';
@@ -253,22 +257,37 @@ function _provision_git_stage($git_path, $files) {
   }
   if ($missing) {
     drush_log(dt('Not in the repository: !files', array('!files' => implode(', ', $missing))), 'warning');
-    if (count($missing) == count($files)) {
+    if ($chosen && count($missing) == count($files)) {
       return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt('None of the named files is in the repository.'));
     }
   }
 
   // What was staged before is unstaged first: then it is new or changed like
-  // the rest.
-  $before = _provision_git_paths($git_path, 'git diff --cached --name-only --no-renames -z');
+  // the rest. A staged removal stays: it takes such a file out of the
+  // repository. Only another site's files are not for a site's task to remove.
+  $before = _provision_git_paths($git_path, 'git diff --cached --name-status --no-renames -z');
   if ($before === FALSE) {
     return FALSE;
   }
+  $before = array_chunk($before, 2);
+  $taken = _provision_git_site_folders($git_path, $files, $folders, $before);
+  if ($taken === FALSE) {
+    return FALSE;
+  }
+  $left = array('site' => array(), 'other' => array(), 'new' => array(), 'tracked' => array());
   $staged = array();
-  foreach ($before as $file) {
-    if (_provision_git_held($git_path, $file, $folders) !== '') {
+  foreach ($before as $change) {
+    list($status, $file) = $change;
+    list($why, $name) = _provision_git_left_out($git_path, $file, $folders, $taken);
+    if ($why !== '' && ($status !== 'D' || $why === 'other')) {
       $staged[] = provision_git_quote($file);
+      $left[$why === 'held' ? ($status === 'A' ? 'new' : 'tracked') : $why][$name] = $name;
     }
+  }
+  if ($staged && _provision_git_is_merging($git_path)) {
+    // Taken out of an open merge, a change would count as merged and be lost.
+    $names = array_merge($left['site'], $left['new'], $left['tracked'], $left['other'] ? array(dt('files of other sites')) : array());
+    return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt('A merge or a rebase is open in this repository, and it changes what this task leaves out of a commit: !files. Finish it on the command line first.', array('!files' => _provision_git_some($names))));
   }
   foreach (array_chunk($staged, 200) as $chunk) {
     if (!drush_shell_cd_and_exec($git_path, 'git --literal-pathspecs reset -q -- ' . implode(' ', $chunk))) {
@@ -276,65 +295,102 @@ function _provision_git_stage($git_path, $files) {
     }
   }
 
-  $changed = _provision_git_paths($git_path, 'git --literal-pathspecs ls-files -z -m -d --' . $named);
-  $unknown = _provision_git_paths($git_path, 'git --literal-pathspecs ls-files -z -o --exclude-standard --' . $named);
-  if ($changed === FALSE || $unknown === FALSE) {
-    return FALSE;
+  $changed = array();
+  $unknown = array();
+  if (!$missing || count($missing) < count($files)) {
+    // Not "ls-files -d": that one takes a file in a folder this user may not
+    // enter for a deleted one, and BOA keeps vendor/drush closed.
+    drush_shell_cd_and_exec($git_path, 'git update-index -q --refresh');
+    $changed = _provision_git_paths($git_path, 'git --literal-pathspecs diff-files --name-status --no-renames --ignore-submodules=dirty -z --' . $named);
+    $unknown = _provision_git_paths($git_path, 'git --literal-pathspecs ls-files -z -o --exclude-standard --' . $named);
+    if ($changed === FALSE || $unknown === FALSE) {
+      return FALSE;
+    }
   }
   $add = array();
-  $new = array();
-  $tracked = array();
+  $remove = array();
   $nested = array();
-  foreach ($changed as $file) {
-    $held = _provision_git_held($git_path, $file, $folders);
-    if ($held !== '') {
-      $tracked[$held] = $held;
+  $closed = array();
+  foreach (array_chunk($changed, 2) as $change) {
+    list($status, $file) = $change;
+    $path = $git_path . '/' . $file;
+    list($why, $name) = _provision_git_left_out($git_path, $file, $folders, $taken);
+    if ($why !== '') {
+      $left[$why === 'held' ? 'tracked' : $why][$name] = $name;
+    }
+    // A file in conflict is taken as it lies there now, or as gone, also when
+    // a folder took its place.
+    elseif ($status === 'D' || ($status === 'U' && !is_link($path) && (!file_exists($path) || (is_dir($path) && !file_exists($path . '/.git'))))) {
+      $remove[$file] = $file;
     }
     else {
       $add[$file] = $file;
     }
   }
   foreach ($unknown as $file) {
-    $held = _provision_git_held($git_path, $file, $folders);
-    if ($held !== '') {
-      $new[$held] = $held;
+    list($why, $name) = _provision_git_left_out($git_path, $file, $folders, $taken);
+    if ($why !== '') {
+      $left[$why === 'held' ? 'new' : $why][$name] = $name;
     }
     elseif (substr($file, -1) === '/') {
       // Git prints a folder only when it is a repository of its own.
       $nested[] = $file;
+    }
+    elseif (!is_link($git_path . '/' . $file) && !file_exists($git_path . '/' . $file)) {
+      // Its folder is closed to this user, so git cannot take it.
+      $closed[] = $file;
     }
     else {
       $add[$file] = $file;
     }
   }
 
-  if ($new) {
-    drush_log(dt('Left out of the commit, Aegir or BOA writes them: !files', array('!files' => _provision_git_some($new))), 'ok');
+  if ($left['new']) {
+    drush_log(dt('Left out of the commit, Aegir or BOA writes them: !files', array('!files' => _provision_git_some($left['new']))), 'ok');
   }
-  if ($tracked) {
-    drush_log(dt('This repository tracks files that Aegir or BOA writes. Their changes stay out of the commit: !files', array('!files' => _provision_git_some($tracked))), 'warning');
+  if ($left['tracked']) {
+    drush_log(dt('This repository tracks files that Aegir or BOA writes. Their changes stay out of the commit, and "git rm --cached" takes the files out of the repository: !files', array('!files' => _provision_git_some($left['tracked']))), 'warning');
+  }
+  if ($left['other']) {
+    // The log of a site does not name the other sites of its platform.
+    drush_log(dt('Left out of the commit, also where it was staged: @count new, changed or deleted files of other sites on this platform.', array('@count' => count($left['other']))), 'ok');
+  }
+  if ($left['site']) {
+    drush_log(dt('Left out of the commit, the repository has no files of these sites yet: !files. To commit the files of a site, name its folder in the task.', array('!files' => _provision_git_some($left['site']))), 'ok');
   }
   if ($nested) {
     drush_log(dt('Left out of the commit, each is a repository of its own: !files', array('!files' => _provision_git_some($nested))), 'ok');
   }
-  if (!$add) {
+  if ($closed) {
+    drush_log(dt('Left out of the commit, they cannot be read here: !files', array('!files' => _provision_git_some($closed))), 'warning');
+  }
+  if (!$add && !$remove) {
     if ($files) {
       drush_log(dt('Nothing to add: the named files are unchanged, or left out here or by .gitignore.'), 'ok');
     }
     return TRUE;
   }
 
-  // The list goes through a file: it can be longer than a command may be.
-  // Sorted, so that a file which became a folder is removed before its files
-  // are added.
-  sort($add, SORT_STRING);
+  // Removals first: a file can become a folder, and a folder a file or a link.
+  return _provision_git_index($git_path, '--force-remove', $remove, dt('Removing deleted files'))
+    && _provision_git_index($git_path, '--add --remove --replace', $add, dt('Adding files'));
+}
+
+/**
+ * Hand a list of files to "git update-index".
+ */
+function _provision_git_index($git_path, $options, $files, $label) {
+  if (!$files) {
+    return TRUE;
+  }
+  // Through a file: the list can be longer than a command may be.
   $list = drush_tempnam('provision_git_');
-  if (file_put_contents($list, implode("\0", $add) . "\0") === FALSE) {
+  if (file_put_contents($list, implode("\0", $files) . "\0") === FALSE) {
     return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt('Could not write the list of files to commit.'));
   }
-  $output = provision_process('git update-index --add --remove --replace -z --stdin < ' . provision_git_quote($list), $git_path, dt('Adding files'), array(), TRUE, NULL, FALSE);
+  $output = provision_process('git update-index ' . $options . ' -z --stdin < ' . provision_git_quote($list), $git_path, $label, array(), TRUE, NULL, FALSE);
   if (!drush_get_context('provision_process_result')->isSuccessful()) {
-    return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', $output ? $output : dt('Adding files failed.'));
+    return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', $output ? $output : dt('!label failed.', array('!label' => $label)));
   }
   return TRUE;
 }
@@ -367,13 +423,172 @@ function _provision_git_sites_in($git_path) {
 }
 
 /**
+ * Whether a merge, a rebase or the like is open in a repository.
+ */
+function _provision_git_is_merging($git_path) {
+  foreach (array('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply') as $name) {
+    if (file_exists($git_path . '/.git/' . $name)) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+/**
+ * Why a path stays out of a commit.
+ *
+ * @param array $taken
+ *   What _provision_git_site_folders() found.
+ *
+ * @return array
+ *   One of 'other' for a file of another site, 'site' for one in a folder the
+ *   repository has nothing of, 'held' for what Aegir or BOA writes, or an empty
+ *   string; and the name for the log.
+ */
+function _provision_git_left_out($git_path, $file, $folders, $taken) {
+  $site = _provision_git_site_of($git_path, $file, $folders);
+  if ($site !== '' && !isset($taken[$site])) {
+    if (d()->type == 'site') {
+      return array('other', $file);
+    }
+    // Not an alias beside the folders, nor a site that is a repository of its
+    // own: to name those would not bring them in.
+    if (substr($file, -1) !== '/' && !in_array(dirname($file), $folders, TRUE)) {
+      return array('site', $site);
+    }
+  }
+  $held = _provision_git_held($git_path, $file, $folders);
+  return array($held === '' ? '' : 'held', $held);
+}
+
+/**
+ * The folder of the site a path belongs to, or an empty string.
+ *
+ * A site is known as Provision knows one, by its settings.php; what is gone
+ * from beside the sites counts as one. An alias there belongs to the site it
+ * points at.
+ */
+function _provision_git_site_of($git_path, $file, $folders) {
+  static $known = array();
+  foreach ($folders as $folder) {
+    if ($folder === '' || !preg_match('#^' . preg_quote($folder, '#') . '/(?!(?:all|default)(?:/|\z))([^/]+)#', $file, $match)) {
+      continue;
+    }
+    $path = $git_path . '/' . $folder . '/' . $match[1];
+    if (!isset($known[$path])) {
+      $name = $match[1];
+      if (is_link($path) && strpos((string) readlink($path), '/') === FALSE) {
+        $name = readlink($path);
+      }
+      $site = $git_path . '/' . $folder . '/' . $name;
+      $known[$path] = array(
+        $folder . '/' . $name,
+        is_file($site . '/settings.php') || is_file($site . '/drushrc.php'),
+        file_exists($path),
+      );
+    }
+    if ($known[$path][1] || !$known[$path][2]) {
+      return $known[$path][0];
+    }
+  }
+  return '';
+}
+
+/**
+ * The folders of sites a commit takes files from.
+ *
+ * A site's task takes them from its own folder only. A platform's task takes
+ * them where the repository has files already, and where a folder or a file in
+ * it was named.
+ *
+ * @param string $git_path
+ *   The top folder of the repository.
+ * @param array $files
+ *   The files and folders that were named.
+ * @param array $folders
+ *   What _provision_git_sites_in() found.
+ * @param array $staged
+ *   What was staged before the task, each a status and a path.
+ *
+ * @return array|bool
+ *   The folders as keys, or FALSE when an error was set.
+ */
+function _provision_git_site_folders($git_path, $files, $folders, $staged) {
+  $taken = array();
+  $top = realpath($git_path);
+  if (d()->type == 'site') {
+    $own = (string) realpath(d()->site_path);
+    if (strpos($own, $top . '/') === 0) {
+      $taken[substr($own, strlen($top) + 1)] = TRUE;
+    }
+    return $taken;
+  }
+  if (!$folders) {
+    return $taken;
+  }
+  $known = _provision_git_paths($git_path, 'git --literal-pathspecs ls-files -z -- ' . implode(' ', array_map('provision_git_quote', $folders)));
+  if ($known === FALSE) {
+    return FALSE;
+  }
+  // A file that is only staged is not in the repository yet, unless a merge
+  // brings it or it is a file of the site under a new name.
+  $known = array_flip($known);
+  $gone = array();
+  foreach ($staged as $change) {
+    if ($change[0] === 'D') {
+      $gone[_provision_git_site_of($git_path, $change[1], $folders)] = TRUE;
+    }
+  }
+  foreach (_provision_git_is_merging($git_path) ? array() : $staged as $change) {
+    if ($change[0] === 'A' && !isset($gone[_provision_git_site_of($git_path, $change[1], $folders)])) {
+      unset($known[$change[1]]);
+    }
+  }
+  foreach (array_merge(array_keys($known), $files) as $file) {
+    $site = _provision_git_site_of($git_path, (string) $file, $folders);
+    if ($site !== '') {
+      $taken[$site] = TRUE;
+    }
+  }
+  return $taken;
+}
+
+/**
+ * Show the state of a repository in the log of the task.
+ *
+ * In the repository of its platform a site's task shows no other site.
+ */
+function _provision_git_show_status($git_path) {
+  $folders = _provision_git_sites_in($git_path);
+  if (d()->type != 'site' || $folders === array('')) {
+    provision_process('git status', $git_path, dt('Git Status'));
+    return;
+  }
+  $taken = _provision_git_site_folders($git_path, array(), $folders, array());
+  $shown = array();
+  $lines = _provision_git_paths($git_path, 'git status --porcelain --no-renames -z');
+  foreach ($lines ? $lines : array() as $line) {
+    $site = _provision_git_site_of($git_path, substr($line, 3), $folders);
+    if ($site === '' || isset($taken[$site])) {
+      $shown[] = $line;
+    }
+  }
+  drush_log(dt('Git Status') . ': ' . ($shown ? _provision_git_some($shown) : dt('no changes')), 'ok');
+}
+
+/**
  * The part of a changed path that stays out of a commit, or an empty string.
  *
  * Beside the names of provision_git_own_files() these are the links Aegir and
- * BOA make: a site's alias next to its folder, and services.yml.
+ * BOA make, a site's alias next to its folder and services.yml, and Backdrop's
+ * example.sites.php, which Verify copies from sites.php.
  */
 function _provision_git_held($git_path, $file, $folders) {
   $held = provision_git_held_part($file, $folders);
+  if ($held === '' && basename($file) === 'example.sites.php' && in_array(dirname($file), $folders, TRUE)
+    && is_file($git_path . '/' . dirname(dirname($file)) . '/core/misc/backdrop.js')) {
+    return $file;
+  }
   if ($held === '' && is_link($git_path . '/' . $file)) {
     $target = (string) readlink($git_path . '/' . $file);
     foreach ($folders as $folder) {
@@ -420,20 +635,22 @@ function _provision_git_some($names) {
  *   The top folder of the repository.
  * @param string $git_url
  *   The address it is pushed to.
+ * @param bool $chosen
+ *   Whether a person chose the files, see _provision_git_stage().
  */
-function _provision_git_commit($git_path, $git_url) {
+function _provision_git_commit($git_path, $git_url, $chosen = TRUE) {
   if (empty($git_path) || !file_exists($git_path . '/.git/config')) {
     return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt('Git repository not found in: !path', array('!path' => $git_path)));
   }
 
-  $files = json_decode(drush_get_option('files', '[]'), TRUE);
+  $files = provision_git_file_list(drush_get_option('files', ''));
   $push = drush_get_option('push', FALSE);
   $name = drush_get_option('name', FALSE);
   $mail = drush_get_option('mail', FALSE);
   $hostmaster_uri = d('hostmaster')->uri;
 
   // If files were chosen, add those; if none, add everything.
-  if (!_provision_git_stage($git_path, is_array($files) ? $files : array())) {
+  if (!_provision_git_stage($git_path, $files, $chosen)) {
     return FALSE;
   }
 
@@ -472,10 +689,11 @@ function _provision_git_commit($git_path, $git_url) {
   $message = provision_git_quote(implode("\n", $message));
 
   // Show git status before commit
-  provision_process('git status', $git_path, dt('Git Status'));
+  _provision_git_show_status($git_path);
 
-  // Git ends with an error when there is nothing to commit, so ask first.
-  if (drush_shell_cd_and_exec($git_path, 'git diff --cached --quiet')) {
+  // Git ends with an error when there is nothing to commit, so ask first. A
+  // merge is committed also when it changes nothing.
+  if (!file_exists($git_path . '/.git/MERGE_HEAD') && drush_shell_cd_and_exec($git_path, 'git diff --cached --quiet')) {
     drush_log(dt('Nothing to commit.'), 'warning');
   }
   else {
@@ -499,7 +717,7 @@ function _provision_git_commit($git_path, $git_url) {
     }
     else {
       provision_process("git push", $git_path, 'Pushing code to remote repository...');
-      provision_process('git status', $git_path, dt('Git Status'));
+      _provision_git_show_status($git_path);
     }
   }
 }
@@ -629,13 +847,15 @@ function drush_provision_git_provision_verify_validate() {
         return drush_set_error('DRUSH_PROVISION_GIT_CLONE_FAILED', dt('The platform root !root is not inside its repository folder !path.', array('!root' => d()->root, '!path' => $path)));
       }
       provision_backend_invoke(d()->name, 'provision-git-clone');
-      // A docroot that is a link in the repository may lead out of it.
-      if (d()->type == 'platform' && file_exists(d()->root) && !_provision_git_root_is_inside(realpath(d()->root), realpath($path))) {
-        return drush_set_error('DRUSH_PROVISION_GIT_CLONE_FAILED', dt('The platform root !root leads out of its repository folder !path.', array('!root' => d()->root, '!path' => $path)));
-      }
     }
     else {
       drush_log(dt("$context_type path ($path) already exist. Not cloning codebase."), 'notice');
+    }
+    // A docroot that is a link in the repository may lead out of it. Asked on
+    // every Verify: a pull or a checkout can bring the link later.
+    if (d()->type == 'platform' && file_exists(d()->root) && _provision_git_root_is_inside(d()->root, $path)
+      && !_provision_git_root_is_inside(realpath(d()->root), realpath($path))) {
+      return drush_set_error('PROVISION_GIT_ROOT_OUTSIDE', dt('The platform root !root leads out of its repository folder !path.', array('!root' => d()->root, '!path' => $path)));
     }
   }
   else {
@@ -818,8 +1038,11 @@ function drush_provision_git_post_provision_features_update_all() {
   // provision-git-commit will handle the push.
   // The features of a site are in the code of its platform.
   if (drush_get_option('commit')) {
-    _provision_git_commit(d()->platform->repo_path, d()->platform->repo_url);
+    // The form names a folder by default, and not every platform has it.
+    _provision_git_commit(d()->platform->repo_path, d()->platform->repo_url, FALSE);
   }
 
-  provision_process('git status', d()->platform->repo_path);
+  if (file_exists(d()->platform->repo_path . '/.git/config')) {
+    _provision_git_show_status(d()->platform->repo_path);
+  }
 }

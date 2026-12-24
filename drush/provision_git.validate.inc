@@ -58,57 +58,77 @@ function provision_git_file_is_valid($file) {
 }
 
 /**
- * What Aegir and BOA write in a site's folder: the one list of it.
+ * What Aegir and BOA write in a platform and its sites: the one list of it.
  *
- * Names inside the folder of a site; a star stands for one folder. These hold
- * the site's own state on this server, its passwords among them, so a commit
- * made by a task never takes them (provision_git_held_part()).
+ * Paths inside the folder of a site, and inside the docroot of a platform; a
+ * star stands for any part of one name. These hold the state of this server,
+ * the names of its sites and their passwords among it, so a commit made by a
+ * task never takes them (provision_git_held_part()).
  */
 function provision_git_own_files() {
   return array(
-    // Every site: its settings, uploads, database dump and search core.
-    'settings.php',
-    'local.settings.php',
-    'civicrm.settings.php',
-    'solr.php',
-    'drushrc.php',
-    'database.sql',
-    'files',
-    'private',
-    // The INI files BOA keeps there, and its copy of the core's services file.
-    'modules/boa_site_control.ini',
-    'modules/default.boa_site_control.ini',
-    'modules/default.services.yml',
-    // Modules an upgrade set aside.
-    'modules-d6d7-quarantine',
-    'modules-preupgrade-quarantine',
-    // Marks of provision and of the nightly run.
-    '.redisOff',
-    '.redisOn',
-    '.llms-fetched.md5',
-    '.llms-seed.checked',
-    // Grav: the environment, the marks of a copy, accounts and secrets.
-    '.env',
-    '.boa-copy',
-    '.boa-store',
-    '.upgrading',
-    'tmp',
-    'user/accounts',
-    'user/config/versions.yaml',
-    'user/config/security-private.php',
-    'user/config/plugins/api-private.php',
-    'user/*/config/security-private.php',
-    'user/*/config/plugins/api-private.php',
-    'user/env/*/config/security-private.php',
-    'user/env/*/config/plugins/api-private.php',
-    // Textpattern: what comes from the shared core.
-    'admin/vendors',
-    'admin/admin-themes',
-    'admin/preview.css',
-    'admin/textpattern.css',
-    'admin/textpattern.js',
-    'public/css.php',
-    'public/files',
+    'site' => array(
+      // Every site: its settings, uploads, database dump and search core.
+      'settings.php',
+      'local.settings.php',
+      'civicrm.settings.php',
+      'solr.php',
+      'drushrc.php',
+      'database.sql',
+      'files',
+      'private',
+      // The INI files BOA keeps there, and its copy of the core's services
+      // file.
+      'modules/boa_site_control.ini',
+      'modules/default.boa_site_control.ini',
+      'modules/default.services.yml',
+      // Modules an upgrade set aside.
+      'modules-d6d7-quarantine',
+      'modules-preupgrade-quarantine',
+      // Marks of provision and of the nightly run.
+      '.redisOff',
+      '.redisOn',
+      '.llms-fetched.md5',
+      '.llms-seed.checked',
+      'libraries/*-fixed*.pid',
+      // Grav: the environment, the marks of a copy, accounts and secrets.
+      '.env',
+      '.boa-copy',
+      '.boa-store',
+      '.upgrading',
+      'tmp',
+      'user/accounts',
+      'user/config/versions.yaml',
+      'user/config/security-private.php',
+      'user/config/plugins/api-private.php',
+      'user/*/config/security-private.php',
+      'user/*/config/plugins/api-private.php',
+      'user/env/*/config/security-private.php',
+      'user/env/*/config/plugins/api-private.php',
+      // Textpattern: what comes from the shared core.
+      'admin/vendors',
+      'admin/admin-themes',
+      'admin/preview.css',
+      'admin/textpattern.css',
+      'admin/textpattern.js',
+      'public/css.php',
+      'public/files',
+    ),
+    'platform' => array(
+      // The names and aliases of the sites on this server.
+      'sites/sites.php',
+      'sites/all/drush/drushrc.php',
+      // The INI files BOA keeps there and the links to its shared modules.
+      'sites/all/modules/boa_platform_control.ini',
+      'sites/all/modules/default.boa_platform_control.ini',
+      'modules/o_contrib*',
+      'modules/.o_contrib*',
+      // Marks of the scripts that set owners and permissions.
+      'sites/all/libraries/*-fixed*.pid',
+      'sites/all/permissions-fix*',
+      'profiles/SA-CORE-2014-005-D7-fix.info',
+      'profiles/core-permissions-update-fix.info',
+    ),
   );
 }
 
@@ -123,18 +143,59 @@ function provision_git_own_files() {
  *   such as 'web/sites'.
  */
 function provision_git_held_part($file, $folders) {
-  $names = array();
-  foreach (provision_git_own_files() as $own) {
-    $names[] = str_replace('\*', '[^/]+', preg_quote($own, '#'));
+  // A file on its way to one of these names, and the package the Drush lock
+  // keeps a copy of.
+  if (preg_match('#\.provision-(?:tmp|[0-9]+-[0-9]+)\z#', $file)
+    || preg_match('#^(?:.*/)?vendor/psr/\._orig_[^/]+(?=/|\z)#', $file, $match)) {
+    return isset($match[0]) ? $match[0] : $file;
+  }
+  static $names = array();
+  foreach ($names ? array() : provision_git_own_files() as $type => $own) {
+    $names[$type] = '(?:' . str_replace('\*', '[^/]*', implode('|', array_map('_provision_git_pattern', $own))) . ')(?=/|\z)';
   }
   foreach ($folders as $folder) {
-    // No site lives in sites/all or sites/default.
-    $site = $folder === '' ? '' : preg_quote($folder, '#') . '/(?!(?:all|default)/)[^/]+/';
-    if (preg_match('#^' . $site . '(?:' . implode('|', $names) . ')(?=/|\z)#', $file, $match)) {
-      return $match[0];
+    if ($folder === '') {
+      $patterns = array($names['site']);
+    }
+    else {
+      // No site lives in sites/all or sites/default.
+      $patterns = array(
+        preg_quote($folder, '#') . '/(?!(?:all|default)/)[^/]+/' . $names['site'],
+        preg_quote(substr($folder, 0, -strlen('sites')), '#') . $names['platform'],
+      );
+    }
+    foreach ($patterns as $pattern) {
+      if (preg_match('#^' . $pattern . '#', $file, $match)) {
+        return $match[0];
+      }
     }
   }
   return '';
+}
+
+/**
+ * One name of the list as part of a pattern.
+ */
+function _provision_git_pattern($name) {
+  return preg_quote($name, '#');
+}
+
+/**
+ * The files of a stored list, or of a text with one path a line.
+ */
+function provision_git_file_list($value) {
+  $files = is_string($value) ? json_decode($value, TRUE) : $value;
+  if (!is_array($files)) {
+    $files = array_filter(array_map('trim', preg_split('/\r\n|\r|\n/', (string) $value)), 'strlen');
+  }
+  foreach ($files as $key => $file) {
+    // As git prints a path: "./web//sites" is "web/sites".
+    if (is_string($file) && $file !== '' && $file[0] !== '/') {
+      $file = preg_replace('#/(?:\.?/)+#', '/', './' . $file);
+      $files[$key] = $file === './' ? '.' : substr($file, 2);
+    }
+  }
+  return array_values($files);
 }
 
 /**

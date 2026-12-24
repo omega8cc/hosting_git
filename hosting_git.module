@@ -181,11 +181,18 @@ function hosting_git_form_hosting_task_confirm_form_alter(&$form, &$form_state) 
           ),
         )
       );
+      // The paths are read from the top of the platform's repository, which
+      // can be a folder above its docroot.
+      $site = node_load($form['nid']['#value']);
+      $platform = $site ? node_load($site->platform) : FALSE;
+      $docroot = $platform && !empty($platform->git['repo_path']) ? _hosting_git_docroot($platform->git['repo_path'], $platform->publish_path) : '';
       $form['parameters']['files'] = array(
-        '#type' => 'textfield',
+        '#type' => 'textarea',
+        '#rows' => 2,
         '#title' => t('Files to Commit'),
-        '#description' => t('All files in this folder will all be added and committed. If left blank, only modified files will be committed.'),
-        '#default_value' => 'sites/all/modules',
+        '#description' => t("One file or folder on each line, as a path inside the repository of the site's platform. Leave this empty to commit all new and changed files. What Ægir writes for a site or a platform, such as settings.php, files, private and sites.php, stays out of the commit, and so do the folders of the other sites."),
+        '#default_value' => ($docroot === '' ? '' : $docroot . '/') . 'sites/all/modules',
+        '#element_validate' => array('hosting_git_validate_files'),
         '#states' => array(
           'visible' => array(
             ':input[name="parameters[commit]"]' => array(
@@ -494,6 +501,31 @@ function _hosting_git_load_rules() {
 }
 
 /**
+ * Checks each line of a list of files and stores the list as the task takes it.
+ */
+function hosting_git_validate_files($element, &$form_state) {
+  $parameters = $form_state['values']['parameters'];
+  if (isset($parameters['commit']) && !$parameters['commit']) {
+    // Nothing is committed, and the field is not on the page.
+    form_set_value($element, '', $form_state);
+    return;
+  }
+  _hosting_git_load_rules();
+  $files = array();
+  foreach (preg_split('/\r\n|\r|\n/', $element['#value']) as $file) {
+    $file = trim($file);
+    if ($file === '') {
+      continue;
+    }
+    if (!drupal_validate_utf8($file) || !provision_git_file_is_valid($file)) {
+      form_error($element, t('%file is not a path inside the repository.', array('%file' => $file)));
+    }
+    $files[$file] = $file;
+  }
+  form_set_value($element, $files ? json_encode(array_values($files)) : '', $form_state);
+}
+
+/**
  * Why a branch, tag or commit name is refused, or an empty string.
  */
 function hosting_git_ref_error($name) {
@@ -506,7 +538,7 @@ function hosting_git_ref_error($name) {
     return t('A branch, tag or commit name cannot start with a dash: Git would take it for an option.');
   }
   if (!provision_git_ref_is_valid($name)) {
-    return t('%name is not a name Git accepts for a branch, a tag or a commit: it cannot hold spaces, two dots in a row, or any of the characters @chars, no part of it can start with a dot, and it cannot end with a dot or a slash.', array(
+    return t('%name is not a name Git accepts for a branch, a tag or a commit: it cannot hold spaces, two dots or two slashes in a row, or any of the characters @chars, no part of it can start with a dot or end with .lock, and it cannot start with a slash or end with a dot or a slash.', array(
       '%name' => $name,
       '@chars' => '~ ^ : ? * [ \\ < > | & ; ( ) \' " ` $',
     ));

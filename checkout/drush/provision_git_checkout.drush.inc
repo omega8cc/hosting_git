@@ -72,15 +72,11 @@ function drush_provision_git_checkout($git_ref) {
   provision_process($command, $path);
   _provision_git_update_git_meta_data();
 
-  if (drush_get_option('push') && !drush_get_error()) {
-    // Only a branch can be pushed: a tag or a commit leaves none checked out.
-    if (drush_shell_cd_and_exec($path, 'git symbolic-ref -q HEAD')) {
-      $branch = drush_shell_exec_output();
-      provision_process('git push --set-upstream origin ' . provision_git_quote(trim(reset($branch))), $path);
-    }
-    else {
-      drush_log(dt('!git_ref is not a branch, so there is nothing to push.', array('!git_ref' => $git_ref)), 'ok');
-    }
+  // Only a new branch is pushed. The form hides "Push the new branch" when
+  // none is made, but its value stays on.
+  if (drush_get_option('branch') && drush_get_option('push') && !drush_get_error()) {
+    // By its full name: a tag can have the same one.
+    provision_process('git push --set-upstream origin ' . provision_git_quote("refs/heads/$git_ref"), $path);
   }
 }
 

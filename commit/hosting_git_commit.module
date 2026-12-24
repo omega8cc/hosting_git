@@ -66,9 +66,10 @@ function hosting_task_git_commit_form($node) {
   $form['files'] = array(
     '#type' => 'textarea',
     '#title' => t('Files to commit'),
-    '#description' => t('One file or folder on each line, as a path inside the repository. Leave this empty to commit all new and changed files. What Ægir writes in the folder of a site, such as settings.php, files and private, stays out of the commit. The log of the task shows the changes before the commit.'),
+    '#description' => t('One file or folder on each line, as a path inside the repository. Leave this empty to commit all new and changed files. What Ægir writes for a site or a platform, such as settings.php, files, private and sites.php, stays out of the commit. The log of the task shows the changes before the commit.')
+      . ($node->type == 'platform' ? ' ' . t('The folder of a site is committed when the repository already has files of it, or when you name it here.') : ''),
     '#rows' => 4,
-    '#element_validate' => array('hosting_git_commit_validate_files'),
+    '#element_validate' => array('hosting_git_validate_files'),
   );
   $form['message'] = array(
     '#type' => 'textarea',
@@ -91,23 +92,4 @@ function hosting_task_git_commit_form($node) {
     '#value' => $user->mail,
   );
   return $form;
-}
-
-/**
- * Checks each line of the file list and stores the list as the task takes it.
- */
-function hosting_git_commit_validate_files($element, &$form_state) {
-  _hosting_git_load_rules();
-  $files = array();
-  foreach (preg_split('/\r\n|\r|\n/', $element['#value']) as $file) {
-    $file = trim($file);
-    if ($file === '') {
-      continue;
-    }
-    if (!drupal_validate_utf8($file) || !provision_git_file_is_valid($file)) {
-      form_error($element, t('%file is not a path inside the repository.', array('%file' => $file)));
-    }
-    $files[$file] = $file;
-  }
-  form_set_value($element, $files ? json_encode(array_values($files)) : '', $form_state);
 }
