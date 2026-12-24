@@ -430,23 +430,6 @@ function _hosting_git_isdirempty($dir) {
 }
 
 /**
- * Get the path to the site specific directory.
- *
- * e.g. /var/aegir/platforms/drupal-7.x/sites/example.com
- */
-function _hosting_git_getsitepath($node) {
-  // Select the platform publish_path for $node->platform.
-  $platform_publishpath = db_query("SELECT publish_path FROM {hosting_platform} WHERE nid = :nid", array(':nid' => $node->platform))->fetchField();
-
-  if ($platform_publishpath) {
-    return $platform_publishpath . '/sites/' . $node->title;
-  }
-  else {
-    return FALSE;
-  }
-}
-
-/**
  * Test to see if a platform or site node has an enabled status.
  *
  * @param object $node
