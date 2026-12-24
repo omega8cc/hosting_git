@@ -21,22 +21,82 @@ function hosting_git_pull_schema() {
         'type' => 'int',
         'not null' => TRUE,
         'default' => 0,
+        'description' => 'When a pull was last queued by the queue or by a call.',
+      ),
+      'last_call' => array(
+        'type' => 'int',
+        'not null' => TRUE,
+        'default' => 0,
+        'description' => 'When the address was last called, whatever came of it.',
       ),
       'last_pull_status' => array(
         'type' => 'int',
         'not null' => TRUE,
         'default' => 0,
+        'description' => 'What came of the last call: a HOSTING_GIT_WEBHOOK_STATUS_ number.',
       ),
       'last_pull_ip' => array(
         'type' => 'varchar',
         'length' => 39,
         'not null' => FALSE,
+        'description' => 'Where the last call came from.',
+      ),
+      'old_address' => array(
+        'type' => 'int',
+        'size' => 'tiny',
+        'not null' => TRUE,
+        'default' => 0,
+        'description' => 'Whether the address by context name, in use before update 7302, still works.',
       ),
     ),
     'primary_key' => array('nid'),
   );
 
   return $schema;
+}
+
+/**
+ * Implements hook_install().
+ */
+function hosting_git_pull_install() {
+  _hosting_git_pull_make_secret();
+}
+
+/**
+ * Implements hook_uninstall().
+ */
+function hosting_git_pull_uninstall() {
+  variable_del('hosting_git_pull_secret');
+  variable_del('hosting_git_pull_webhook_ip_acl');
+  variable_del('hosting_git_pull_webhook_last_ip');
+}
+
+/**
+ * Implements hook_requirements().
+ */
+function hosting_git_pull_requirements($phase) {
+  $requirements = array();
+  if ($phase == 'runtime' && ($open = hosting_git_pull_open_old_addresses())) {
+    $requirements['hosting_git_pull'] = array(
+      'title' => t('Git pull addresses'),
+      'value' => format_plural(count($open), 'One old address is open to everybody', '@count old addresses are open to everybody'),
+      'description' => hosting_git_pull_open_old_addresses_text($open),
+      'severity' => REQUIREMENT_WARNING,
+    );
+  }
+  return $requirements;
+}
+
+/**
+ * Make the random value the codes in the pull addresses are made from.
+ *
+ * It lives in the database, not in the hash salt: the salt changes when an
+ * upgrade moves the panel to its new platform, the database moves with it.
+ */
+function _hosting_git_pull_make_secret() {
+  if (variable_get('hosting_git_pull_secret', '') === '') {
+    variable_set('hosting_git_pull_secret', bin2hex(drupal_random_bytes(32)));
+  }
 }
 
 /**
@@ -55,4 +115,32 @@ function hosting_git_pull_update_7301() {
   db_delete('hosting_git_pull')
     ->condition('nid', db_select('node', 'n')->fields('n', array('nid')), 'NOT IN')
     ->execute();
+}
+
+/**
+ * Give each site and platform a pull address nobody can work out. The address in
+ * use today goes on working until the new one is called.
+ */
+function hosting_git_pull_update_7302() {
+  if (!db_field_exists('hosting_git_pull', 'last_call')) {
+    db_add_field('hosting_git_pull', 'last_call', array(
+      'type' => 'int',
+      'not null' => TRUE,
+      'default' => 0,
+      'description' => 'When the address was last called, whatever came of it.',
+    ));
+    db_query('UPDATE {hosting_git_pull} SET last_call = last_pull');
+  }
+  if (!db_field_exists('hosting_git_pull', 'old_address')) {
+    db_add_field('hosting_git_pull', 'old_address', array(
+      'type' => 'int',
+      'size' => 'tiny',
+      'not null' => TRUE,
+      'default' => 0,
+      'description' => 'Whether the address by context name, in use before update 7302, still works.',
+    ));
+    // 2 is "Automatic Git Pull".
+    db_query('UPDATE {hosting_git_pull} SET old_address = 1 WHERE pull_method = 2');
+  }
+  _hosting_git_pull_make_secret();
 }

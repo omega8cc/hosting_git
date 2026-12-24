@@ -146,8 +146,8 @@ function hosting_git_pull_form_alter(&$form, &$form_state, $form_id) {
         '#type' => 'textfield',
         '#title' => t('Webhook URL'),
         '#value' => _hosting_git_pull_callback_url($node),
-        '#description' => t('Requests to this URL will trigger a "Git Pull" task for !link. Configure your repo to hit this URL when it receives a commit.', array(
-          '!link' => l(t('this platform'), "node/{$node->nid}"),
+        '#description' => t('Requests to this URL will trigger a "Git Pull" task for !link. Configure your repo to hit this URL when it receives a commit. Whoever knows the URL can start a pull: treat it like a password.', array(
+          '!link' => l($node->title, "node/{$node->nid}"),
         )),
         '#attributes' => array(
           'onclick' => 'this.select()',
@@ -158,6 +158,25 @@ function hosting_git_pull_form_alter(&$form, &$form_state, $form_id) {
           ),
         ),
       );
+      $record = _hosting_git_pull_record($node->nid);
+      $form['git']['pull_calls'] = array(
+        '#type' => 'container',
+        '#states' => $form['git']['pull_url']['#states'],
+      );
+      $form['git']['pull_calls']['last'] = array(
+        '#type' => 'item',
+        '#title' => t('Last request'),
+        '#markup' => _hosting_git_pull_last_call_text($record),
+      );
+      if ($record && $record->old_address) {
+        $form['git']['pull_calls']['old_end'] = array(
+          '#type' => 'checkbox',
+          '#title' => t('Stop accepting the old webhook URL'),
+          '#description' => t('The webhook URL shown here before still works, so nothing has broken. Please replace it at your repository host with the one above. The old one stops working when the new one receives its first commit, or now if you check this box.'),
+          '#default_value' => FALSE,
+          '#parents' => array('git', 'pull_old_end'),
+        );
+      }
     }
   }
 
@@ -169,6 +188,15 @@ function hosting_git_pull_form_alter(&$form, &$form_state, $form_id) {
       '#collapsed' => TRUE,
     );
 
+    if ($open = hosting_git_pull_open_old_addresses()) {
+      $form['pullhook']['#collapsed'] = FALSE;
+      $form['pullhook']['open'] = array(
+        '#prefix' => '<div class="messages warning">',
+        '#markup' => hosting_git_pull_open_old_addresses_text($open),
+        '#suffix' => '</div>',
+      );
+    }
+
     $form['pullhook']['hosting_git_pull_webhook_ip_acl'] = array(
       '#type' => 'textarea',
       '#title' => t('Control Access by IP'),
@@ -178,7 +206,7 @@ function hosting_git_pull_form_alter(&$form, &$form_state, $form_id) {
 
     // Add some help text on what to fill in.
     $items = array();
-    $items[] = t('Enter the IP addresses that are allowed to trigger a "Pull Code" task. You may specify address ranges using CIDR notation (e.g. 192.168.1.0/24).');
+    $items[] = t('Enter the IP addresses that are allowed to trigger a "Pull Code" task. You may specify address ranges using CIDR notation (e.g. 192.168.1.0/24 or 2001:db8::/32).');
     $items[] = t("Your local computer's IP address is %ip.", array('%ip' => ip_address()));
 
     // Show the last IP used to call our webhook. To make adding it easier.
@@ -250,6 +278,10 @@ function hosting_git_pull_method_options() {
  */
 function hosting_git_pull_node_update($node) {
   if ($node->type == 'platform' || $node->type == 'site') {
+    // The old address has the site's name in it: a new name ends it as well.
+    if (!empty($node->git['pull_old_end']) || ($node->type == 'site' && isset($node->original->title) && $node->original->title !== $node->title)) {
+      _hosting_git_pull_end_old_address($node->nid);
+    }
     db_merge('hosting_git_pull')
       ->key(array('nid' => $node->nid))
       ->fields(array(
@@ -320,9 +352,32 @@ function _hosting_git_pull_node_load_defaults($node) {
 function hosting_pull_queue($count) {
 
   foreach (_hosting_git_pull_queue_nids() as $nid) {
-    $args = array('reset_hard' => TRUE);
-    hosting_add_task($nid, 'git-pull', $args);
+    _hosting_git_pull_add_task($nid);
   }
+}
+
+/**
+ * Queue a pull, unless one waits already: that one brings all there is.
+ *
+ * @return int
+ *   HOSTING_GIT_WEBHOOK_STATUS_OK, _WAITING or _NOT_QUEUED.
+ */
+function _hosting_git_pull_add_task($nid) {
+  // Calls at the same moment: the one that holds the lock queues the pull.
+  $lock = 'hosting_git_pull_' . $nid;
+  if (!lock_acquire($lock) || hosting_task_queued_nid($nid, 'git-pull')) {
+    lock_release($lock);
+    return HOSTING_GIT_WEBHOOK_STATUS_WAITING;
+  }
+  $task = hosting_add_task($nid, 'git-pull', array('reset_hard' => TRUE));
+  if (!empty($task->nid)) {
+    db_update('hosting_git_pull')
+      ->fields(array('last_pull' => REQUEST_TIME))
+      ->condition('nid', $nid)
+      ->execute();
+  }
+  lock_release($lock);
+  return empty($task->nid) ? HOSTING_GIT_WEBHOOK_STATUS_NOT_QUEUED : HOSTING_GIT_WEBHOOK_STATUS_OK;
 }
 
 /**
@@ -350,22 +405,106 @@ function _hosting_git_pullqueue_get_nodes() {
 }
 
 /**
- * Create a security hash code based on the node.
+ * What is known of a node's pull address, or FALSE.
  */
-function _hosting_git_pull_webhook_hash_create($node) {
+function _hosting_git_pull_record($nid) {
+  return db_query('SELECT * FROM {hosting_git_pull} WHERE nid = :nid', array(':nid' => $nid))->fetchObject();
+}
+
+/**
+ * The code in the pull address of a site or platform.
+ */
+function _hosting_git_pull_code($nid) {
+  if (variable_get('hosting_git_pull_secret', '') === '') {
+    module_load_install('hosting_git_pull');
+    _hosting_git_pull_make_secret();
+  }
+  return hash_hmac('sha256', 'git-pull:' . $nid, variable_get('hosting_git_pull_secret', ''));
+}
+
+/**
+ * The code in the address shown before update 7302. Anybody can work it out.
+ */
+function _hosting_git_pull_old_code($node) {
   return md5($node->hosting_name . $node->nid);
 }
 
 /**
- * Create the full URL that is displayed in the node view.
- *
- * This URL can be given to the GitHub WebHook to invoke a pull after a commit.
+ * From now on only the address of today works.
+ */
+function _hosting_git_pull_end_old_address($nid) {
+  db_update('hosting_git_pull')
+    ->fields(array('old_address' => 0))
+    ->condition('nid', $nid)
+    ->execute();
+}
+
+/**
+ * The full address to give to a Git service, which calls it after a push.
  */
 function _hosting_git_pull_callback_url($node) {
-  if (isset($node->hosting_name)) {
-    return url(HOSTING_GIT_WEBHOOK_CALLBACK_URL
-      . '/' . $node->hosting_name
-      . '/' . _hosting_git_pull_webhook_hash_create($node),
-      array('absolute' => TRUE));
+  return url(HOSTING_GIT_WEBHOOK_CALLBACK_URL . '/' . $node->nid . '/' . _hosting_git_pull_code($node->nid), array('absolute' => TRUE));
+}
+
+/**
+ * What the last call to the address was, and what came of it.
+ */
+function _hosting_git_pull_last_call_text($record) {
+  if (!$record || !$record->last_call) {
+    return t('None yet.');
   }
+  $results = array(
+    HOSTING_GIT_WEBHOOK_STATUS_OK => t('a Git pull was queued'),
+    HOSTING_GIT_WEBHOOK_STATUS_ACCESS_DENIED => t('refused, this IP address is not on the list of allowed ones'),
+    HOSTING_GIT_WEBHOOK_STATUS_INVALID_CODE => t('refused, the URL was wrong'),
+    HOSTING_GIT_WEBHOOK_STATUS_OTHER_REF => t('ignored, the commit was to another branch'),
+    HOSTING_GIT_WEBHOOK_STATUS_NOT_AUTOMATIC => t('refused, automatic Git pull was not selected'),
+    HOSTING_GIT_WEBHOOK_STATUS_WAITING => t('a Git pull was waiting already'),
+    HOSTING_GIT_WEBHOOK_STATUS_NOT_ENABLED => t('refused, the site or platform was not enabled'),
+    HOSTING_GIT_WEBHOOK_STATUS_NOT_QUEUED => t('the Git pull could not be queued'),
+  );
+  return t('@time from @ip: @result.', array(
+    '@time' => format_date($record->last_call, 'short'),
+    '@ip' => $record->last_pull_ip,
+    '@result' => isset($results[$record->last_pull_status]) ? $results[$record->last_pull_status] : t('unknown'),
+  ));
+}
+
+/**
+ * The IP addresses and ranges that may call, or an empty list for everybody.
+ */
+function _hosting_git_pull_allowed_ips() {
+  return array_filter(array_map('trim', explode("\n", variable_get('hosting_git_pull_webhook_ip_acl', HOSTING_GIT_WEBHOOK_DEFAULT_ALLOWED_IPS))));
+}
+
+/**
+ * Sites and platforms anybody can start a pull of: the old address, whose code
+ * can be worked out, still works and no list limits who may call.
+ *
+ * @return array
+ *   Titles by node number.
+ */
+function hosting_git_pull_open_old_addresses() {
+  if (_hosting_git_pull_allowed_ips()) {
+    return array();
+  }
+  return db_query('SELECT n.nid, n.title FROM {hosting_git_pull} g
+                    INNER JOIN {node} n ON n.nid = g.nid
+                     LEFT JOIN {hosting_site} s ON s.vid = n.vid
+                     LEFT JOIN {hosting_platform} p ON p.vid = n.vid
+                         WHERE g.old_address = 1 AND g.pull_method = :callback
+                           AND COALESCE(s.status, p.status) <> :deleted
+                      ORDER BY n.title',
+    array(':callback' => HOSTING_GIT_PULL_CALLBACK, ':deleted' => HOSTING_SITE_DELETED))->fetchAllKeyed();
+}
+
+/**
+ * What to do about them.
+ */
+function hosting_git_pull_open_old_addresses_text($open) {
+  $links = array();
+  foreach ($open as $nid => $title) {
+    $links[] = l($title, 'node/' . $nid . '/edit');
+  }
+  return t('The list of allowed IP addresses is empty, and these still accept their old webhook URL, which can be guessed: !links. Replace the URL at the repository host with the one shown on the edit form.', array('!links' => implode(', ', $links)));
 }
