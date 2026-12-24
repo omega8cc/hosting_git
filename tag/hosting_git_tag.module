@@ -61,13 +61,6 @@ function hosting_task_git_tag_form($node) {
     )
   );
 
-  $form['reset_hard'] = array(
-    '#title' => t('Run <code>git reset --hard</code> before checkout?'),
-    '#description' => t("Revert all uncommitted changes before creating or changing the branch"),
-    '#type' => 'checkbox',
-    '#default_value' => TRUE,
-  );
-
   $form['push'] = array(
     '#title' => t('Push Tag to remote'),
     '#description' => t("Push the tag to the repository's remote.     "),
