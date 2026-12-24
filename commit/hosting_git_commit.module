@@ -1,8 +1,9 @@
 <?php
 
-use GitWrapper\GitWrapper;
-use GitWrapper\GitWorkingCopy;
-use GitWrapper\GitException;
+/**
+ * @file
+ * The Git commit task: its form, its access and its permissions.
+ */
 
 /**
  * Implements hook_hosting_tasks().
@@ -46,104 +47,135 @@ function hosting_git_commit_permission() {
 
 
 /**
- * Access function for the pull task on sites.
+ * Access function for the commit task on sites and platforms.
  */
 function hosting_git_commit_task_access($node) {
-  // Only consider doing this if we have a git repo.
-  if (empty($node->git['repo_url'])) {
-    return FALSE;
-  }
-
-  if (user_access("create {$node->type} git-commit task") && node_access('view', $node)) {
-    return TRUE;
-  }
+  return hosting_git_task_access($node, 'git-commit', "create {$node->type} git-commit task");
 }
 
 /**
- * @return mixed
+ * The repository folder of a site or platform, or FALSE when it has none here.
+ *
+ * Without the folder's own .git, git would climb to the one of the platform
+ * around a site and show that instead.
+ */
+function _hosting_git_commit_repo_path($node) {
+  $path = $node->type == 'platform' ? $node->git['repo_path'] : _hosting_git_getsitepath($node);
+  $path = $path ? realpath($path) : FALSE;
+  return $path && file_exists($path . '/.git') ? $path : FALSE;
+}
+
+/**
+ * Read something from a repository for the commit form.
+ *
+ * The web server's user does not own the repository, so git is told to trust
+ * this one folder for this one command. Nothing is written.
+ *
+ * @param string $repo_path
+ *   The repository folder.
+ * @param string $command
+ *   A git command of ours, holding no value from the panel.
+ */
+function _hosting_git_commit_read($repo_path, $command) {
+  _hosting_git_load_rules();
+  $handle = popen('cd ' . provision_git_quote($repo_path) . ' && GIT_OPTIONAL_LOCKS=0 git -c '
+    . provision_git_quote('safe.directory=' . $repo_path) . ' ' . $command . ' 2>/dev/null', 'r');
+  if (!$handle) {
+    return '';
+  }
+  // A large repository's diff is cut here; the form shows its first lines.
+  $output = stream_get_contents($handle, 200000);
+  pclose($handle);
+  return is_string($output) ? $output : '';
+}
+
+/**
+ * The changed files of a repository, as options of the commit form.
+ */
+function _hosting_git_commit_changed_files($repo_path) {
+  $options = array();
+  $entries = explode("\0", _hosting_git_commit_read($repo_path, 'status --porcelain -z'));
+  while (($entry = array_shift($entries)) !== NULL) {
+    $path = (string) substr($entry, 3);
+    if ($path === '' || !drupal_validate_utf8($path)) {
+      continue;
+    }
+    $code = trim(substr($entry, 0, 2));
+    if ($code[0] == 'R' || $code[0] == 'C') {
+      // The next entry is the file's old name.
+      array_shift($entries);
+    }
+    if ($code == '??') {
+      $label = '<span class="text-muted">' . t('New') . '</span>';
+    }
+    elseif (strpos($code, 'D') !== FALSE) {
+      $label = '<span class="text-danger">' . t('Deleted') . '</span>';
+    }
+    elseif ($code[0] == 'A') {
+      $label = '<span class="text-success">' . t('Added') . '</span>';
+    }
+    else {
+      $label = '<span class="text-info">' . t('Modified') . '</span>';
+    }
+    $options[$path] = $label . ' <code class="text-muted">' . check_plain($path) . '</code>';
+  }
+  return $options;
+}
+
+/**
+ * Text of git as markup, its length limited.
+ */
+function _hosting_git_commit_output($text, $limit) {
+  $lines = explode("\n", rtrim($text));
+  $count = count($lines);
+  if ($count > $limit) {
+    $lines = array_slice($lines, 0, $limit);
+    $lines[] = "# SHOWING $limit of $count LINES.";
+  }
+  return '<pre>' . check_plain(implode("\n", $lines)) . '</pre>';
+}
+
+/**
+ * The commit form: the changed files, a message and whether to push.
  */
 function hosting_task_git_commit_form($node) {
-
   global $user;
-  $options = array();
 
-  if ($node->type == 'platform') {
-    $repo_path = $node->git['repo_path'];
-  } elseif ($node->type == 'site') {
-    $repo_path = $node->publish_path . '/sites/' . $node->title;
+  $repo_path = _hosting_git_commit_repo_path($node);
+  $status = $repo_path ? _hosting_git_commit_read($repo_path, 'status') : '';
+  if ($status === '') {
+    $form['git_info'] = array(
+      '#type' => 'item',
+      '#title' => t('Git Status & Diff'),
+      '#markup' => t('The changes cannot be shown here. The task will commit all new and changed files.'),
+    );
   }
-
-  try {
-    $wrapper = new GitWrapper();
-    $git = $wrapper->workingCopy($repo_path);
-    $diff_stat = array_filter(explode(PHP_EOL,$wrapper->git('diff --numstat', $repo_path)));
-    $status = array_filter(explode(PHP_EOL, $git->getStatus()));
-
-    // Generate list of files
-    foreach ($status as &$line) {
-      $items = array_filter(explode(' ', trim($line)));
-      $file  = array_combine(array('status', 'path'), $items);
-
-      if ($file['status'] == 'A') {
-        $options[$file['path']] = '<span class="text-success">Added</span>';
-      }
-      elseif ($file['status'] == 'M') {
-        $options[$file['path']] = '<span class="text-info">Modified</span>';
-      }
-      elseif ($file['status'] == 'D') {
-        $options[$file['path']] = '<span class="text-danger">Deleted</span>';
-      }
-      elseif ($file['status'] == '??') {
-        $options[$file['path']] = '<span class="text-muted">New</span>';
-      }
-      $options[$file['path']] .= "<code class='text-muted'>{$file['path']}</code>";
-    }
+  else {
+    $form['git_info'] = array(
+      '#type' => 'fieldset',
+      '#title' => t('Git Status & Diff'),
+      '#collapsible' => TRUE,
+      '#collapsed' => TRUE,
+      '#weight' => 100,
+      '#prefix' => '<div class="alert alert-info">',
+      '#suffix' => t('It is recommended to read the git diff before you commit.') . '</div>',
+    );
+    $form['git_info']['status'] = array(
+      '#type' => 'markup',
+      '#markup' => _hosting_git_commit_output($status, 100),
+    );
+    $form['git_info']['diff'] = array(
+      '#type' => 'markup',
+      '#markup' => _hosting_git_commit_output(_hosting_git_commit_read($repo_path, 'diff --no-ext-diff --no-textconv'), 1000),
+    );
+    $form['files'] = array(
+      '#title' => t('Files'),
+      '#description' => t('Check the boxes next to the files you wish to commit.  If you leave all boxes unchecked, all new and changed files will be committed.'),
+      '#type' => 'checkboxes',
+      '#options' => _hosting_git_commit_changed_files($repo_path),
+      '#element_validate' => array('hosting_git_commit_validate_files'),
+    );
   }
-  catch (GitException $e) {
-    drupal_set_message("Cannot Commit Changes: Unable to load git repository at path '{$repo_path}'. Something is wrong: either the path in the database is wrong, or the files are missing from their intended location.", 'error');
-    drupal_set_message($e->getMessage(), 'error');
-  }
-  $form['git_info'] = array(
-    '#type' => 'fieldset',
-    '#title' => t('Git Status & Diff'),
-    '#collapsible' => TRUE,
-    '#collapsed' => TRUE,
-    '#weight' => 100,
-    '#prefix' => '<div class="alert alert-info">',
-    '#suffix' => t('It is recommended to read the git diff before you commit.') . '</div>',
-  );
-
-  // Limit status to 1000 lines
-  $output = shell_exec("cd $repo_path; git -c color.ui=always  status");
-  $lines = explode("\n", $output);
-  $count = count($lines);
-  if ($count > 100) {
-    $lines = array_slice($lines, 0, 100);
-    $lines[] = "# STATUS TRUNCATED. SHOWING 100 of $count LINES.";
-  }
-  $git_status  = implode("\n", $lines);
-
-  // Get git diff.
-  $git_diff = trim(shell_exec("cd $repo_path; git -c color.ui=always diff"));
-
-  $form['git_info']['status'] = array(
-    '#type' => 'markup',
-    '#markup' => theme('devshop_ascii', array(
-      'output' => $git_status
-    )),
-  );
-  $form['git_info']['diff'] = array(
-    '#type' => 'markup',
-    '#markup' => theme('devshop_ascii', array(
-      'output' => $git_diff
-    )),
-  );
-  $form['files'] = array(
-    '#description' => t('Check the boxes next to the files you wish to commit.  If you leave all boxes unchecked, all new and changed files will be committed.'),
-    '#type' => 'checkboxes',
-    '#options' => $options,
-    '#element_validate' => array('hosting_git_commit_validate_files'),
-  );
   $form['message'] = array(
     '#type' => 'textarea',
     '#title' => t('Git Commit Message'),
@@ -167,15 +199,18 @@ function hosting_task_git_commit_form($node) {
   return $form;
 }
 
-
 /**
  * Converts list of files to json encode for hosting task arguments table.
  * @param $element
  * @param $form_state
  */
 function hosting_git_commit_validate_files($element, &$form_state) {
-  if (!empty($element['#value'])) {
-    $values = json_encode(array_filter(array_values($element['#value'])));
-    form_set_value($element, $values, $form_state);
+  $files = array();
+  foreach ((array) $element['#value'] as $file) {
+    // An unticked box is the number 0, a ticked one its file's name.
+    if (is_string($file) && $file !== '') {
+      $files[] = $file;
+    }
   }
+  form_set_value($element, $files ? json_encode($files) : '', $form_state);
 }

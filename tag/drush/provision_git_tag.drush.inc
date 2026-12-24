@@ -44,10 +44,17 @@ function drush_provision_git_tag($git_tag = '') {
     return drush_set_error('DRUSH_PROVISION_GIT_TAG_FAILED', dt("Git tag failed: Must specify a tag name."));
   }
 
-  $command = "git tag " . escapeshellarg(trim($git_tag));
-  if (drush_get_option('message', '')) {
-    $command .= ' -m ' . escapeshellarg(drush_get_option('message'));
+  $git_tag = is_string($git_tag) ? trim($git_tag) : '';
+  if (!provision_git_ref_is_valid($git_tag)) {
+    return drush_set_error('DRUSH_PROVISION_GIT_TAG_FAILED', dt("Git tag failed: !git_tag is not a name Git accepts for a tag.", array('!git_tag' => json_encode($git_tag))));
   }
+
+  $command = 'git tag ' . provision_git_quote($git_tag);
+  if (drush_get_option('message', '')) {
+    $command .= ' -m ' . provision_git_quote(drush_get_option('message'));
+  }
+  // The full name: a branch of the same name is another thing.
+  $git_tag_arg = provision_git_quote('refs/tags/' . $git_tag);
 
   // Try to perform the git checkout.
   provision_process($command, $path, 'Creating tag...');
@@ -57,12 +64,12 @@ function drush_provision_git_tag($git_tag = '') {
 
     // If 'checkout' was specified, checkout the tag.
     if (drush_get_option('checkout', FALSE)) {
-      provision_process("git checkout $git_tag", $path, 'Checking out tag...');
+      provision_process("git checkout $git_tag_arg --", $path, 'Checking out tag...');
     }
 
     // If 'push' was specified, run git push.
     if (drush_get_option('push', FALSE)) {
-      provision_process("git push origin $git_tag", $path, 'Pushing tag...');
+      provision_process("git push origin $git_tag_arg", $path, 'Pushing tag...');
     }
 
     _provision_git_update_git_meta_data();

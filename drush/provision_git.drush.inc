@@ -5,6 +5,8 @@
  * Provision/Drush hooks for git commands.
  */
 
+require_once dirname(__FILE__) . '/provision_git.validate.inc';
+
 /**
  * Implementation of hook_drush_command().
  */
@@ -208,52 +210,55 @@ function drush_provision_git_push() {
 
 /**
  * Implements the provision-git-commit command.
+ *
+ * It commits in the repository of the site or platform the task runs on, the
+ * one provision_git_is_repo() found.
  */
 function drush_provision_git_commit() {
+  _provision_git_commit(drush_get_option('repo_path'), d()->repo_url);
+}
 
-  if (d()->type == 'site') {
-    $git_url = d()->platform->repo_url;
-    $git_path = d()->platform->repo_path;
-
-  } elseif (d()->type == 'platform') {
-    $git_url = d()->repo_url;
-    $git_path = d()->repo_path;
+/**
+ * Commit the added and changed files of a repository.
+ *
+ * @param string $git_path
+ *   The top folder of the repository.
+ * @param string $git_url
+ *   The address it is pushed to.
+ */
+function _provision_git_commit($git_path, $git_url) {
+  if (empty($git_path) || !file_exists($git_path . '/.git/config')) {
+    return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt('Git repository not found in: !path', array('!path' => $git_path)));
   }
 
-  $files = json_decode(drush_get_option('files', '[]'));
+  $files = json_decode(drush_get_option('files', '[]'), TRUE);
   $push = drush_get_option('push', FALSE);
   $name = drush_get_option('name', FALSE);
   $mail = drush_get_option('mail', FALSE);
   $hostmaster_uri = d('hostmaster')->uri;
 
-  $repo_path = drush_get_option('repo_path');
-
-  // If files option was detected
-  if ($files) {
+  // If files were chosen, add those; if none, add everything.
+  $cmd = 'git add -A';
+  if (is_array($files) && count($files)) {
     $files_list = '';
-
     foreach ($files as $file) {
-      $file = $git_path . '/' . $file;
-      if (file_exists($file)) {
-        $files_list .= ' ' . $file;
+      if (!provision_git_file_is_valid($file)) {
+        return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt('!file is not a file of this repository.', array('!file' => json_encode($file))));
+      }
+      // A file that is gone from the disk is a deletion to commit when git
+      // knows it; any other missing name would stop the whole command.
+      $arg = provision_git_quote($file);
+      if (file_exists($git_path . '/' . $file) || is_link($git_path . '/' . $file)
+        || drush_shell_cd_and_exec($git_path, 'git --literal-pathspecs ls-files --error-unmatch -- ' . $arg)) {
+        $files_list .= ' ' . $arg;
       }
     }
-
-    // If files lists is not empty, add "git add" command to queue.
-    if (!empty($files_list)) {
-      $cmd = "git add {$files_list}";
+    if ($files_list === '') {
+      return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt('None of the chosen files is in the repository any more.'));
     }
+    $cmd = 'git --literal-pathspecs add -A --' . $files_list;
   }
-  // If no files are specified, add everything,
-  else {
-    $cmd = 'git add -A';
-  }
-
-  if ($cmd) {
-    provision_process($cmd, $git_path, dt('Adding files'));
-  }
-
-  provision_process('git status', $git_path, dt('Git Status'));
+  provision_process($cmd, $git_path, dt('Adding files'));
 
   $target = d()->name;
 
@@ -282,45 +287,26 @@ function drush_provision_git_commit() {
     $env['GIT_COMMITTER_NAME'] = $name;
   }
   if (!empty($mail)) {
-    $env['GIT_AUTHOR_MAIL'] = $mail;
-    $env['GIT_COMMITTER_MAIL'] = $mail;
+    $env['GIT_AUTHOR_EMAIL'] = $mail;
+    $env['GIT_COMMITTER_EMAIL'] = $mail;
   }
 
   // Implode message array and prepare for command insertion.
-  $message = escapeshellarg(implode("\n", $message));
+  $message = provision_git_quote(implode("\n", $message));
 
   // Show git status before commit
   provision_process('git status', $git_path, dt('Git Status'));
 
-  // Unfortunately, git exits with
-  // a status of 1 if there are no files to commit. This causes
-  // drush_shell_cd_and_exec() to return FALSE and we think the
-  // commit failed. So we have to resort to some hackery. We scan
-  // the output and count how many files don't starts with '#'.
-  // if the count is 1, then we have to assume there was nothing
-  // to commit.
-
-  // Run commit process with environment variables.
-  $output = provision_process("git commit -m {$message}", $git_path, 'Committing changes', $env, TRUE, NULL, FALSE);
-
-  $process = drush_get_context('provision_process_result');
-  if (!$process->isSuccessful()) {
-    $comments = 0;
-    $lines = 0;
-    $lines_array = explode("\n", $output);
-    foreach ($lines_array as $line) {
-      if (strpos($line, '#') === 0) {
-        $comments++;
-      }
-      else {
-        $lines++;
-      }
-    }
-    if ($comments > 0 && $lines == 1) {
-      drush_log(dt('Nothing to commit.'), 'warning');
-    }
-    elseif (strpos($output, 'nothing to commit, working directory clean') === FALSE) {
-      return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', $output);
+  // Git ends with an error when there is nothing to commit, so ask first.
+  if (drush_shell_cd_and_exec($git_path, 'git diff --cached --quiet')) {
+    drush_log(dt('Nothing to commit.'), 'warning');
+  }
+  else {
+    // Run commit process with environment variables.
+    $output = provision_process("git commit -m {$message}", $git_path, 'Committing changes', $env, TRUE, NULL, FALSE);
+    $process = drush_get_context('provision_process_result');
+    if (!$process->isSuccessful()) {
+      return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', $output ? $output : dt('Git commit failed.'));
     }
   }
 
@@ -329,7 +315,8 @@ function drush_provision_git_commit() {
 
     // Do a little pre-check to ensure we don't hang at http password.
     $git_url = parse_url($git_url);
-    if (($git_url['scheme'] == 'http' || $git_url['scheme'] == 'https') && empty($git_url['pass'])) {
+    $scheme = isset($git_url['scheme']) ? $git_url['scheme'] : '';
+    if (($scheme == 'http' || $scheme == 'https') && empty($git_url['pass'])) {
       drush_log('http git url detected, with no password. Unable to push to this repository.', 'warning');
       return;
     }
@@ -389,13 +376,19 @@ function drush_provision_git_clone($git_url = '', $path = '', $git_ref = '') {
     return drush_set_error('DRUSH_PROVISION_GIT_CLONE_FAILED', dt('Directory already exists.'));
   }
 
-  $command = 'git clone --recursive ';
-  $command .= escapeshellarg(trim($git_url));
-  $command .= ' ' . escapeshellarg(trim($path));
-
-  if ($git_ref) {
-    $command .= ' --branch ' . escapeshellarg(trim($git_ref));
+  $git_url = is_string($git_url) ? trim($git_url) : '';
+  if (!provision_git_url_is_valid($git_url)) {
+    return drush_set_error('DRUSH_PROVISION_GIT_CLONE_FAILED', dt('Git clone failed: the repository address is empty, starts with a dash or holds control characters.'));
   }
+  $command = 'git clone --recursive';
+  if ($git_ref) {
+    $git_ref = is_string($git_ref) ? trim($git_ref) : '';
+    if (!provision_git_ref_is_valid($git_ref)) {
+      return drush_set_error('DRUSH_PROVISION_GIT_CLONE_FAILED', dt("Git clone failed: !git_ref is not a name Git accepts for a branch or a tag.", array('!git_ref' => json_encode($git_ref))));
+    }
+    $command .= ' --branch ' . provision_git_quote($git_ref);
+  }
+  $command .= ' -- ' . provision_git_quote($git_url) . ' ' . provision_git_quote(trim($path));
 
   // Try to perform the git clone
   provision_process($command);
@@ -415,7 +408,7 @@ function drush_provision_git_add($path = '') {
   // file's clone path (drush_provision_git_clone) already uses
   // escapeshellarg(trim($path)); apply the same pattern here.
   // See DECISIONS.md Decision 002.
-  if (drush_shell_cd_and_exec($repo_path, 'git add ' . escapeshellarg($path))) {
+  if (drush_shell_cd_and_exec($repo_path, 'git add -- ' . provision_git_quote($path))) {
     drush_log(dt('Git add: ' . $path), 'ok');
   }
 }
@@ -455,7 +448,14 @@ function drush_provision_git_provision_verify_validate() {
         '%type' => $context_type,
         '%path' => $path,
       )), 'success');
+      if (d()->type == 'platform' && !_provision_git_root_is_inside(d()->root, $path)) {
+        return drush_set_error('DRUSH_PROVISION_GIT_CLONE_FAILED', dt('The platform root !root is not inside its repository folder !path.', array('!root' => d()->root, '!path' => $path)));
+      }
       provision_backend_invoke(d()->name, 'provision-git-clone');
+      // A docroot that is a link in the repository may lead out of it.
+      if (d()->type == 'platform' && file_exists(d()->root) && !_provision_git_root_is_inside(realpath(d()->root), realpath($path))) {
+        return drush_set_error('DRUSH_PROVISION_GIT_CLONE_FAILED', dt('The platform root !root leads out of its repository folder !path.', array('!root' => d()->root, '!path' => $path)));
+      }
     }
     else {
       drush_log(dt("$context_type path ($path) already exist. Not cloning codebase."), 'notice');
@@ -467,6 +467,19 @@ function drush_provision_git_provision_verify_validate() {
       _provision_git_update_git_meta_data();
     }
   }
+}
+
+/**
+ * Whether a platform root is a repository folder or lies inside it.
+ */
+function _provision_git_root_is_inside($root, $repo_path) {
+  // The panel keeps the repository folder as it was typed, the root tidied.
+  $root = rtrim(preg_replace('@/(\.?/)+@', '/', $root . '/'), '/');
+  $repo_path = rtrim(preg_replace('@/(\.?/)+@', '/', $repo_path . '/'), '/');
+  if ($repo_path === '' || strpos($root . '/', $repo_path . '/') !== 0) {
+    return FALSE;
+  }
+  return !in_array('..', explode('/', substr($root, strlen($repo_path))), TRUE);
 }
 
 /**
@@ -626,8 +639,9 @@ function provision_git_provision_services() {
 function drush_provision_git_post_provision_features_update_all() {
 
   // provision-git-commit will handle the push.
+  // The features of a site are in the code of its platform.
   if (drush_get_option('commit')) {
-    drush_provision_git_commit();
+    _provision_git_commit(d()->platform->repo_path, d()->platform->repo_url);
   }
 
   provision_process('git status', d()->platform->repo_path);

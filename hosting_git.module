@@ -111,17 +111,17 @@ function hosting_git_form_alter(&$form, &$form_state, $form_id) {
       $form['git']['repo_url_display'] = array(
         '#type' => 'item',
         '#title' => t('Repo URL'),
-        '#markup' => $node->git['repo_url'],
+        '#markup' => check_plain($node->git['repo_url']),
       );
       $form['git']['repo_path_display'] = array(
         '#type' => 'item',
         '#title' => t('Repo Path'),
-        '#markup' => $node->git['repo_path'],
+        '#markup' => check_plain($node->git['repo_path']),
       );
       $form['git']['git_ref_display'] = array(
         '#type' => 'item',
         '#title' => 'Branch or tag name',
-        '#markup' => isset($node->git['git_ref']) ? $node->git['git_ref'] : 'master',
+        '#markup' => isset($node->git['git_ref']) ? check_plain($node->git['git_ref']) : 'master',
         '#description' => 'Use a checkout task to change this value.',
       );
 
@@ -227,6 +227,8 @@ function hosting_git_form_hosting_task_confirm_form_alter(&$form, &$form_state) 
  */
 function hosting_git_node_submit($node, $form, &$form_state) {
   if (!empty($form_state['values']['git']['repo_docroot'])) {
+    $node->git['repo_docroot'] = trim($node->git['repo_docroot'], " /");
+    $form_state['values']['git']['repo_docroot'] = $node->git['repo_docroot'];
     $form_state['values']['git']['repo_path'] = $node->git['repo_path'] = $node->publish_path;
     $form_state['values']['publish_path'] = $node->publish_path = $node->git['repo_path'] . '/' . $node->git['repo_docroot'];
   }
@@ -398,7 +400,7 @@ function hosting_git_node_view($node) {
       );
     }
 
-    $ref = $node->git['git_ref'] ? $node->git['git_ref'] : t('Pending Verification');
+    $ref = $node->git['git_ref'] ? check_plain($node->git['git_ref']) : t('Pending Verification');
     $node->content['info']['git_ref'] = array(
       '#type' => 'item',
       '#title' => t('Git reference'),
@@ -463,6 +465,73 @@ function _hosting_git_site_or_platform_enabled($node) {
 }
 
 /**
+ * What every task of this module needs beside its own permission.
+ *
+ * These tasks bring their own access callbacks, so the rules that
+ * hosting_task_menu_access() has for the other tasks are asked for here: the
+ * account may see the site or change the platform, and the site or platform
+ * is in a state that takes tasks.
+ *
+ * @param object $node
+ *   The site or platform the task would run on.
+ * @param string $task
+ *   The task type.
+ * @param string $permission
+ *   The permission to create that task on this kind of object.
+ *
+ * @return bool
+ */
+function hosting_git_task_access($node, $task, $permission) {
+  if (!is_object($node) || empty($node->nid) || empty($node->git['repo_url']) || !user_access($permission)) {
+    return FALSE;
+  }
+  if (function_exists('hosting_static_task_is_refused') && hosting_static_task_is_refused($node, $task)) {
+    return FALSE;
+  }
+  if (hosting_task_outstanding($node->nid, 'delete')) {
+    return FALSE;
+  }
+  if ($node->type == 'site') {
+    return node_access('view', $node)
+      && ($node->site_status == HOSTING_SITE_ENABLED || ($node->site_status != HOSTING_SITE_DELETED && hosting_task_outstanding($node->nid, 'enable')))
+      && $node->nid != hosting_get_hostmaster_site_nid()
+      && !(function_exists('hosting_site_is_leftover') && hosting_site_is_leftover($node->nid));
+  }
+  if ($node->type == 'platform') {
+    return node_access('update', $node) && $node->platform_status != HOSTING_PLATFORM_DELETED;
+  }
+  return FALSE;
+}
+
+/**
+ * Load the rules a Git name, a docroot and a repository address must meet.
+ */
+function _hosting_git_load_rules() {
+  module_load_include('inc', 'hosting_git', 'drush/provision_git.validate');
+}
+
+/**
+ * Why a branch, tag or commit name is refused, or an empty string.
+ */
+function hosting_git_ref_error($name) {
+  _hosting_git_load_rules();
+  $name = is_string($name) ? trim($name) : '';
+  if ($name === '') {
+    return t('Give the name of a branch or tag, or a commit hash.');
+  }
+  if ($name[0] === '-') {
+    return t('A branch, tag or commit name cannot start with a dash: Git would take it for an option.');
+  }
+  if (!provision_git_ref_is_valid($name)) {
+    return t('%name is not a name Git accepts for a branch, a tag or a commit: it cannot hold spaces, two dots in a row, or any of the characters @chars, no part of it can start with a dot, and it cannot end with a dot or a slash.', array(
+      '%name' => $name,
+      '@chars' => '~ ^ : ? * [ \\ < > | & ; ( ) \' " ` $',
+    ));
+  }
+  return '';
+}
+
+/**
  * Implements hook_node_validate().
  *
  * SECURITY: repo_url and git_ref propagate into shell command construction
@@ -487,5 +556,15 @@ function hosting_git_node_validate($node, $form) {
         array('@field' => $field)
       ));
     }
+  }
+  _hosting_git_load_rules();
+  if (!empty($node->git['repo_url']) && !provision_git_url_is_valid(trim($node->git['repo_url']))) {
+    form_set_error('git][repo_url', t('The repository address cannot start with a dash or hold control characters.'));
+  }
+  if (!empty($node->git['git_ref']) && ($error = hosting_git_ref_error($node->git['git_ref'])) !== '') {
+    form_set_error('git][git_ref', $error);
+  }
+  if (!empty($node->git['repo_docroot']) && !provision_git_docroot_is_valid(trim($node->git['repo_docroot']))) {
+    form_set_error('git][repo_docroot', t('The docroot is a folder inside the repository, such as web or docroot: it cannot start with a dash, hold two dots as one of its parts, or hold characters a shell reads.'));
   }
 }

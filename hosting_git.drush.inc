@@ -41,7 +41,7 @@ function drush_hosting_git_pre_hosting_task($task) {
       // Pass the option provision_git expects.
       $task->options['branch'] = 1;
     }
-    if (isset($task->task_args['checkout'])) {
+    if (!empty($task->task_args['checkout'])) {
       // Pass the option provision_git expects.
       $task->options['checkout'] = TRUE;
     }

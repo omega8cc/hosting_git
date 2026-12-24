@@ -24,18 +24,10 @@ function hosting_git_checkout_hosting_tasks() {
 }
 
 /**
- * Access function for the checkout task on platforms.
+ * Access function for the checkout task on sites and platforms.
  */
 function hosting_git_checkout_access_checkout($node) {
-  // Only consider doing this if we have a git repo.
-  if (empty($node->git['repo_url'])) {
-    return FALSE;
-  }
-  if (($node->type == 'site' && user_access('create site git-checkout task'))
-    || ($node->type == 'platform' && user_access('create platform git-checkout task'))) {
-    return TRUE;
-  }
-  return FALSE;
+  return hosting_git_task_access($node, 'git-checkout', "create {$node->type} git-checkout task");
 }
 
 /**
@@ -62,7 +54,7 @@ function hosting_task_git_checkout_form($node) {
   $form['current_git_ref'] = array(
     '#type' => 'item',
     '#title' => t('Current Git Reference'),
-    '#markup' => $node->git['git_ref'],
+    '#markup' => check_plain($node->git['git_ref']),
     '#field_prefix' => '<code>',
     '#field_suffix' => '</code>',
     '#description' => t('The current git reference for this !type.', array('!type' => $node->type)),
@@ -104,6 +96,17 @@ function hosting_task_git_checkout_form($node) {
   );
 
   return $form;
+}
+
+/**
+ * Validate the checkout form: the name must be one Git accepts.
+ */
+function hosting_task_git_checkout_form_validate($form, &$form_state) {
+  $name = trim($form_state['values']['parameters']['git_ref']);
+  if (($error = hosting_git_ref_error($name)) !== '') {
+    form_set_error('parameters][git_ref', $error);
+  }
+  form_set_value($form['parameters']['git_ref'], $name, $form_state);
 }
 
 /**
