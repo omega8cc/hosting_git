@@ -274,19 +274,35 @@ function _provision_git_stage($git_path, $files, $chosen = TRUE) {
   if ($taken === FALSE) {
     return FALSE;
   }
-  $left = array('site' => array(), 'other' => array(), 'new' => array(), 'tracked' => array());
+  $left = array('site' => array(), 'other' => array(), 'held' => array(), 'aside' => array(), 'patched' => array(), 'tracked' => array());
   $staged = array();
+  $merging = _provision_git_is_merging($git_path);
   foreach ($before as $change) {
     list($status, $file) = $change;
-    list($why, $name) = _provision_git_left_out($git_path, $file, $folders, $taken);
-    if ($why !== '' && ($status !== 'D' || $why === 'other')) {
+    list($why, $name) = _provision_git_left_out($git_path, $file, $folders, $taken, $status === 'A');
+    if ($why === 'aside') {
+      // Staged by "git add -A" while the lock is closed. Any other removal, and
+      // every one of a merge, is meant.
+      $unstage = $status === 'D' && basename($file) === 'drush' && !$merging;
+    }
+    elseif ($why === 'held' && $merging && $status === 'A' && basename($file) === 'development.services.yml') {
+      $unstage = FALSE;
+    }
+    else {
+      $unstage = $why !== '' && ($status !== 'D' || $why === 'other');
+    }
+    if ($unstage) {
       $staged[] = provision_git_quote($file);
-      $left[$why === 'held' ? ($status === 'A' ? 'new' : 'tracked') : $why][$name] = $name;
+      $left[$why === 'held' && $status !== 'A' ? 'tracked' : $why][$name] = $name;
+    }
+    elseif ($why === '' && $status === 'M' && _provision_git_is_patched($git_path, $file, 'HEAD')) {
+      $staged[] = provision_git_quote($file);
+      $left['patched'][$file] = $file;
     }
   }
-  if ($staged && _provision_git_is_merging($git_path)) {
+  if ($staged && $merging) {
     // Taken out of an open merge, a change would count as merged and be lost.
-    $names = array_merge($left['site'], $left['new'], $left['tracked'], $left['other'] ? array(dt('files of other sites')) : array());
+    $names = array_merge($left['site'], $left['held'], $left['aside'], $left['patched'], $left['tracked'], $left['other'] ? array(dt('files of other sites')) : array());
     return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt('A merge or a rebase is open in this repository, and it changes what this task leaves out of a commit: !files. Finish it on the command line first.', array('!files' => _provision_git_some($names))));
   }
   foreach (array_chunk($staged, 200) as $chunk) {
@@ -300,14 +316,18 @@ function _provision_git_stage($git_path, $files, $chosen = TRUE) {
   if (!$missing || count($missing) < count($files)) {
     // Not "ls-files -d": that one takes a file in a folder this user may not
     // enter for a deleted one, and BOA keeps vendor/drush closed.
-    drush_shell_cd_and_exec($git_path, 'git update-index -q --refresh');
-    $changed = _provision_git_paths($git_path, 'git --literal-pathspecs diff-files --name-status --no-renames --ignore-submodules=dirty -z --' . $named);
+    // A file is not changed by its mode alone: BOA sets the mode of every file
+    // and takes the right to run it away, and the repository keeps its own.
+    drush_shell_cd_and_exec($git_path, 'git -c core.fileMode=false update-index -q --refresh');
+    $changed = _provision_git_paths($git_path, 'git -c core.fileMode=false --literal-pathspecs diff-files --name-status --no-renames --ignore-submodules=dirty -z --' . $named);
     $unknown = _provision_git_paths($git_path, 'git --literal-pathspecs ls-files -z -o --exclude-standard --' . $named);
     if ($changed === FALSE || $unknown === FALSE) {
       return FALSE;
     }
   }
   $add = array();
+  $new = array();
+  $solved = array();
   $remove = array();
   $nested = array();
   $closed = array();
@@ -315,22 +335,39 @@ function _provision_git_stage($git_path, $files, $chosen = TRUE) {
     list($status, $file) = $change;
     $path = $git_path . '/' . $file;
     list($why, $name) = _provision_git_left_out($git_path, $file, $folders, $taken);
-    if ($why !== '') {
+    if ($why === 'aside' && $status === 'U') {
+      // A conflict about a removal ends with it.
+      $remove[$file] = $file;
+    }
+    elseif ($why !== '') {
       $left[$why === 'held' ? 'tracked' : $why][$name] = $name;
+    }
+    elseif ($status === 'M' && _provision_git_is_patched($git_path, $file, '')) {
+      $left['patched'][$file] = $file;
     }
     // A file in conflict is taken as it lies there now, or as gone, also when
     // a folder took its place.
     elseif ($status === 'D' || ($status === 'U' && !is_link($path) && (!file_exists($path) || (is_dir($path) && !file_exists($path . '/.git'))))) {
       $remove[$file] = $file;
     }
+    elseif ($status === 'U') {
+      $solved[] = provision_git_quote($file);
+    }
+    elseif ($status === 'T') {
+      // A link that became a file has the mode of the file.
+      $new[$file] = $file;
+    }
     else {
       $add[$file] = $file;
     }
   }
   foreach ($unknown as $file) {
-    list($why, $name) = _provision_git_left_out($git_path, $file, $folders, $taken);
+    list($why, $name) = _provision_git_left_out($git_path, $file, $folders, $taken, TRUE);
     if ($why !== '') {
-      $left[$why === 'held' ? 'new' : $why][$name] = $name;
+      $left[$why][$name] = $name;
+    }
+    elseif (_provision_git_is_patched($git_path, $file, '')) {
+      $left['patched'][$file] = $file;
     }
     elseif (substr($file, -1) === '/') {
       // Git prints a folder only when it is a repository of its own.
@@ -341,12 +378,18 @@ function _provision_git_stage($git_path, $files, $chosen = TRUE) {
       $closed[] = $file;
     }
     else {
-      $add[$file] = $file;
+      $new[$file] = $file;
     }
   }
 
-  if ($left['new']) {
-    drush_log(dt('Left out of the commit, Aegir or BOA writes them: !files', array('!files' => _provision_git_some($left['new']))), 'ok');
+  if ($left['held']) {
+    drush_log(dt('Left out of the commit, Aegir or BOA writes them: !files', array('!files' => _provision_git_some($left['held']))), 'ok');
+  }
+  if ($left['aside']) {
+    drush_log(dt('Not taken for deleted, BOA has moved them on this server: !files. To remove one from the repository, commit that on the command line.', array('!files' => _provision_git_some($left['aside']))), 'ok');
+  }
+  if ($left['patched']) {
+    drush_log(dt('Left out of the commit, only the lock of the local Drush has changed them: !files', array('!files' => _provision_git_some($left['patched']))), 'ok');
   }
   if ($left['tracked']) {
     drush_log(dt('This repository tracks files that Aegir or BOA writes. Their changes stay out of the commit, and "git rm --cached" takes the files out of the repository: !files', array('!files' => _provision_git_some($left['tracked']))), 'warning');
@@ -364,22 +407,30 @@ function _provision_git_stage($git_path, $files, $chosen = TRUE) {
   if ($closed) {
     drush_log(dt('Left out of the commit, they cannot be read here: !files', array('!files' => _provision_git_some($closed))), 'warning');
   }
-  if (!$add && !$remove) {
+  if (!$add && !$new && !$solved && !$remove) {
     if ($files) {
       drush_log(dt('Nothing to add: the named files are unchanged, or left out here or by .gitignore.'), 'ok');
     }
     return TRUE;
   }
 
+  // The mode of a file in conflict is known to "git add" alone.
+  foreach (array_chunk($solved, 200) as $chunk) {
+    if (!drush_shell_cd_and_exec($git_path, 'git -c core.fileMode=false --literal-pathspecs add -f -- ' . implode(' ', $chunk))) {
+      return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', implode("\n", drush_shell_exec_output()));
+    }
+  }
+
   // Removals first: a file can become a folder, and a folder a file or a link.
   return _provision_git_index($git_path, '--force-remove', $remove, dt('Removing deleted files'))
-    && _provision_git_index($git_path, '--add --remove --replace', $add, dt('Adding files'));
+    && _provision_git_index($git_path, '--add --remove --replace', $add, dt('Adding changed files'), '-c core.fileMode=false ')
+    && _provision_git_index($git_path, '--add --remove --replace', $new, dt('Adding files'));
 }
 
 /**
  * Hand a list of files to "git update-index".
  */
-function _provision_git_index($git_path, $options, $files, $label) {
+function _provision_git_index($git_path, $options, $files, $label, $config = '') {
   if (!$files) {
     return TRUE;
   }
@@ -388,7 +439,7 @@ function _provision_git_index($git_path, $options, $files, $label) {
   if (file_put_contents($list, implode("\0", $files) . "\0") === FALSE) {
     return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt('Could not write the list of files to commit.'));
   }
-  $output = provision_process('git update-index ' . $options . ' -z --stdin < ' . provision_git_quote($list), $git_path, $label, array(), TRUE, NULL, FALSE);
+  $output = provision_process('git ' . $config . 'update-index ' . $options . ' -z --stdin < ' . provision_git_quote($list), $git_path, $label, array(), TRUE, NULL, FALSE);
   if (!drush_get_context('provision_process_result')->isSuccessful()) {
     return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', $output ? $output : dt('!label failed.', array('!label' => $label)));
   }
@@ -439,15 +490,20 @@ function _provision_git_is_merging($git_path) {
  *
  * @param array $taken
  *   What _provision_git_site_folders() found.
+ * @param bool $new
+ *   Whether the repository does not have the file yet.
  *
  * @return array
  *   One of 'other' for a file of another site, 'site' for one in a folder the
- *   repository has nothing of, 'held' for what Aegir or BOA writes, or an empty
- *   string; and the name for the log.
+ *   repository has nothing of, 'held' for what Aegir or BOA writes, 'aside' for
+ *   a file of the project that BOA has moved, or an empty string; and the name
+ *   for the log.
  */
-function _provision_git_left_out($git_path, $file, $folders, $taken) {
+function _provision_git_left_out($git_path, $file, $folders, $taken, $new = FALSE) {
   $site = _provision_git_site_of($git_path, $file, $folders);
-  if ($site !== '' && !isset($taken[$site])) {
+  $held = _provision_git_held($git_path, $file, $folders);
+  // The name of a copy on its way into place is held whole, not as a site.
+  if ($site !== '' && !isset($taken[$site]) && ($held !== $site || d()->type == 'site')) {
     if (d()->type == 'site') {
       return array('other', $file);
     }
@@ -457,8 +513,176 @@ function _provision_git_left_out($git_path, $file, $folders, $taken) {
       return array('site', $site);
     }
   }
-  $held = _provision_git_held($git_path, $file, $folders);
-  return array($held === '' ? '' : 'held', $held);
+  $path = $git_path . '/' . $file;
+  if ($held !== '') {
+    // Grav keeps an empty mark in the folders a new site starts without.
+    return $new || basename($file) !== '.gitkeep' || file_exists($path) ? array('held', $held) : array('aside', $file);
+  }
+  if (!$new && !file_exists($path) && !is_link($path)) {
+    // The lock of the codebase's own Drush gives its tool another name. The
+    // folder of Drush itself is there as long as the project has it.
+    if (preg_match('#(?:^|/)vendor/(?:bin|drush/drush)/drush\z#', $file)
+      && (is_file(dirname($path) . '/.off-drush') || is_link(dirname($path) . '/.off-drush'))
+      && is_dir(preg_replace('#/(?:bin|drush/drush)/drush\z#', '/drush', $path))) {
+      return array('aside', $file);
+    }
+    // The nightly run gives each site its own copy of these two, for a week at
+    // a time, and takes the one in the docroot away.
+    if (in_array(basename($file), array('robots.txt', 'llms.txt'), TRUE)) {
+      foreach ($folders as $folder) {
+        if ($folder !== '' && $file === substr($folder, 0, -strlen('sites')) . basename($file) && is_dir($git_path . '/' . $folder)) {
+          return array('aside', $file);
+        }
+      }
+    }
+  }
+  // BOA puts core's own copy of this file back where a project has none.
+  if ($new && basename($file) === 'development.services.yml' && in_array(dirname($file), $folders, TRUE)) {
+    $core = $git_path . '/' . dirname(dirname($file)) . '/core/assets/scaffold/files/development.services.yml';
+    if (is_file($core) && is_file($path) && md5_file($core) === md5_file($path)) {
+      return array('held', $file);
+    }
+  }
+  return array('', '');
+}
+
+/**
+ * The lines BOA changes in place in files of the project, and what they were.
+ *
+ * Its lock of the codebase's own Drush patches a few files of Drupal 10 and
+ * newer. Read from the patches themselves, which change line by line.
+ *
+ * @return array
+ *   The end of the path of each file, and for each line BOA puts there the
+ *   lines it can have replaced.
+ */
+function _provision_git_patches() {
+  static $files = NULL;
+  if ($files !== NULL) {
+    return $files;
+  }
+  $files = array();
+  $found = array_merge(glob('/data/conf/patches/drupal-*-aegir-*.patch') ?: array(), glob('/var/aegir/patches/drupal-*-aegir-*.patch') ?: array());
+  foreach ($found as $patch) {
+    $name = '';
+    $old = array();
+    foreach (is_readable($patch) ? file($patch, FILE_IGNORE_NEW_LINES) : array() as $line) {
+      if (preg_match('#^\+\+\+ b/(\S+)#', $line, $match)) {
+        // The patch for the console starts in the folder of Symfony.
+        $name = strpos($match[1], 'core/') === 0 ? $match[1] : 'vendor/symfony/' . $match[1];
+        $old = array();
+      }
+      elseif ($name !== '' && $line !== '' && $line[0] === '-' && strpos($line, '--- ') !== 0) {
+        $old[] = substr($line, 1);
+      }
+      elseif ($name !== '' && $line !== '' && $line[0] === '+' && $old) {
+        $files[$name][substr($line, 1)][] = array_shift($old);
+      }
+    }
+  }
+  return $files;
+}
+
+/**
+ * The lines BOA can have put into a file, see _provision_git_patches().
+ */
+function _provision_git_patches_of($file) {
+  foreach (_provision_git_patches() as $name => $lines) {
+    if ($file === $name || substr($file, -strlen('/' . $name)) === '/' . $name) {
+      return $lines;
+    }
+  }
+  return array();
+}
+
+/**
+ * A file as the index has it ('') or as a commit has it, in lines.
+ */
+function _provision_git_show($git_path, $file, $from) {
+  $copy = drush_tempnam('provision_git_');
+  if (!drush_shell_cd_and_exec($git_path, '{ git show ' . provision_git_quote($from . ':' . $file) . ' > ' . provision_git_quote($copy) . '; }')) {
+    return array();
+  }
+  return file($copy, FILE_IGNORE_NEW_LINES);
+}
+
+/**
+ * Whether a file differs from the repository by what BOA has done to it alone.
+ *
+ * An update of the same file is the project's and is committed.
+ */
+function _provision_git_is_patched($git_path, $file, $from) {
+  // On a server with an older Drush 8 the package lies under a copy of Drush's
+  // own, and the genuine one beside it.
+  if (preg_match('#^((?:.*/)?vendor/psr)/log/#s', $file, $match) && function_exists('_provision_psr_log_detyped')) {
+    return _provision_psr_log_detyped($git_path . '/' . $match[1] . '/log') === TRUE && _provision_psr_log_detyped($git_path . '/' . $match[1] . '/._orig_log') === FALSE;
+  }
+  $lines = _provision_git_patches_of($file);
+  if (!$lines || !is_readable($git_path . '/' . $file)) {
+    return FALSE;
+  }
+  $now = file($git_path . '/' . $file, FILE_IGNORE_NEW_LINES);
+  $was = _provision_git_show($git_path, $file, $from);
+  if (count($now) !== count($was)) {
+    return FALSE;
+  }
+  $changed = 0;
+  foreach ($now as $i => $line) {
+    if ($line !== $was[$i]) {
+      if (!isset($lines[$line]) || !in_array($was[$i], $lines[$line], TRUE)) {
+        return FALSE;
+      }
+      $changed++;
+    }
+  }
+  return $changed > 0;
+}
+
+/**
+ * Put back what BOA has moved or patched in a project, before a pull.
+ *
+ * A commit leaves these out, so git takes them for changes nobody has committed
+ * and does not pull. A Verify and the nightly run make them again. While the
+ * owner has changes of his own nothing is touched, and they stop the pull.
+ */
+function _provision_git_put_back($git_path) {
+  $folders = _provision_git_sites_in($git_path);
+  drush_shell_cd_and_exec($git_path, 'git -c core.fileMode=false update-index -q --refresh');
+  $changed = _provision_git_paths($git_path, 'git -c core.fileMode=false diff-files --name-status --no-renames --ignore-submodules=dirty -z');
+  $back = array();
+  foreach (array_chunk($changed ? $changed : array(), 2) as $change) {
+    list($why) = _provision_git_left_out($git_path, $change[1], $folders, array());
+    if ($why !== 'aside' && ($why !== '' || !_provision_git_is_patched($git_path, $change[1], ''))) {
+      return;
+    }
+    $back[] = $change[1];
+  }
+  if ($back && drush_shell_cd_and_exec($git_path, 'git --literal-pathspecs checkout -- ' . implode(' ', array_map('provision_git_quote', $back)))) {
+    drush_log(dt('Put back for the pull, BOA had moved or changed them on this server: !files', array('!files' => _provision_git_some($back))), 'ok');
+  }
+}
+
+/**
+ * Warn when what is committed has lines of BOA's in it.
+ *
+ * From an update of such a file made while the lock was closed, a first commit
+ * of the whole codebase, or a commit of an earlier release.
+ */
+function _provision_git_warn_patched($git_path) {
+  $paths = '';
+  foreach (array_keys(_provision_git_patches()) as $name) {
+    $paths .= ' ' . provision_git_quote($name) . ' ' . provision_git_quote('*/' . $name);
+  }
+  $with = array();
+  $files = $paths === '' ? array() : _provision_git_paths($git_path, 'git ls-files -z --' . $paths);
+  foreach ($files ? $files : array() as $file) {
+    if (array_intersect(_provision_git_show($git_path, $file, ''), array_keys(_provision_git_patches_of($file)))) {
+      $with[$file] = $file;
+    }
+  }
+  if ($with) {
+    drush_log(dt('The repository has lines that the lock of the local Drush puts into these files, and another copy of the project cannot run its Drush with them: !files. Run "Unlock Local Drush" on the platform, then commit again.', array('!files' => _provision_git_some($with))), 'warning');
+  }
 }
 
 /**
@@ -561,12 +785,12 @@ function _provision_git_site_folders($git_path, $files, $folders, $staged) {
 function _provision_git_show_status($git_path) {
   $folders = _provision_git_sites_in($git_path);
   if (d()->type != 'site' || $folders === array('')) {
-    provision_process('git status', $git_path, dt('Git Status'));
+    provision_process('git -c core.fileMode=false status', $git_path, dt('Git Status'));
     return;
   }
   $taken = _provision_git_site_folders($git_path, array(), $folders, array());
   $shown = array();
-  $lines = _provision_git_paths($git_path, 'git status --porcelain --no-renames -z');
+  $lines = _provision_git_paths($git_path, 'git -c core.fileMode=false status --porcelain --no-renames -z');
   foreach ($lines ? $lines : array() as $line) {
     $site = _provision_git_site_of($git_path, substr($line, 3), $folders);
     if ($site === '' || isset($taken[$site])) {
@@ -580,10 +804,11 @@ function _provision_git_show_status($git_path) {
  * The part of a changed path that stays out of a commit, or an empty string.
  *
  * Beside the names of provision_git_own_files() these are the links Aegir and
- * BOA make, a site's alias next to its folder, services.yml and the js.php of
- * the shared js module in the docroot, and Backdrop's example.sites.php, which
- * Verify copies from sites.php. A services.yml or js.php that is a file, or a
- * link inside the repository, is the owner's.
+ * BOA make: every one into the code BOA shares between the accounts, whatever
+ * its name (js.php, o_contrib and, in a platform BOA built, the core), a site's
+ * alias next to its folder, and services.yml; and Backdrop's example.sites.php,
+ * which Verify copies from sites.php. A services.yml that is a file, or a link
+ * inside the repository, is the owner's.
  */
 function _provision_git_held($git_path, $file, $folders) {
   $held = provision_git_held_part($file, $folders);
@@ -591,14 +816,22 @@ function _provision_git_held($git_path, $file, $folders) {
     && is_file($git_path . '/' . dirname(dirname($file)) . '/core/misc/backdrop.js')) {
     return $file;
   }
+  // Ordinary words, held where the folder is of that kind.
+  foreach ($held === '' ? array('grav' => 'system/defines.php', 'drupal7' => 'modules/system/system.module') : array() as $type => $sign) {
+    $part = provision_git_held_part($file, $folders, array($type));
+    if ($part !== '' && is_file($git_path . '/' . dirname($part) . '/' . $sign)) {
+      return $part;
+    }
+  }
   if ($held === '' && is_link($git_path . '/' . $file)) {
     $target = (string) readlink($git_path . '/' . $file);
+    if (preg_match('#^/data/(?:disk/)?all/#', $target)) {
+      return $file;
+    }
     foreach ($folders as $folder) {
-      // The docroot is the folder that holds "sites"; a site has none.
       $site = $folder === '' ? '' : preg_quote($folder, '#') . '/[^/]+/';
-      $shared = $folder === '' ? '' : '|' . preg_quote(substr($folder, 0, -strlen('sites')), '#') . 'js\.php';
       if (($folder !== '' && dirname($file) === $folder && strpos($target, '/') === FALSE)
-        || (strpos($target, '/') === 0 && preg_match('#^(?:' . $site . 'services\.yml' . $shared . ')\z#', $file))) {
+        || (strpos($target, '/') === 0 && preg_match('#^' . $site . 'services\.yml\z#', $file))) {
         return $file;
       }
     }
@@ -694,6 +927,8 @@ function _provision_git_commit($git_path, $git_url, $chosen = TRUE) {
 
   // Show git status before commit
   _provision_git_show_status($git_path);
+
+  _provision_git_warn_patched($git_path);
 
   // Git ends with an error when there is nothing to commit, so ask first. A
   // merge is committed also when it changes nothing.

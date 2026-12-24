@@ -60,10 +60,13 @@ function provision_git_file_is_valid($file) {
 /**
  * What Aegir and BOA write in a platform and its sites: the one list of it.
  *
- * Paths inside the folder of a site, and inside the docroot of a platform; a
+ * Paths inside the folder of a site ("site", "grav"), inside the docroot of a
+ * platform ("platform", "drupal7") and anywhere in the codebase ("codebase"); a
  * star stands for any part of one name. These hold the state of this server,
  * the names of its sites and their passwords among it, so a commit made by a
- * task never takes them (provision_git_held_part()).
+ * task never takes them (provision_git_held_part()). The names under "grav" and
+ * "drupal7" are ordinary words: they count only in a site or docroot of that
+ * kind, which the caller has to know (_provision_git_held()).
  */
 function provision_git_own_files() {
   return array(
@@ -77,6 +80,12 @@ function provision_git_own_files() {
       'database.sql',
       'files',
       'private',
+      // The same two set aside when they move to another disk.
+      'files.autosymlink-residue.*',
+      'private.autosymlink-residue.*',
+      // Marks for tar in the folders a backup leaves out.
+      '*/exclude.tag',
+      'public/*/exclude.tag',
       // The INI files BOA keeps there, and its copy of the core's services
       // file.
       'modules/boa_site_control.ini',
@@ -94,10 +103,14 @@ function provision_git_own_files() {
       // Grav: the environment, the marks of a copy, accounts and secrets.
       '.env',
       '.boa-copy',
+      '.boa-copy.*',
       '.boa-store',
+      '.boa-store.*',
       '.upgrading',
       'tmp',
       'user/accounts',
+      'user/*.*/accounts',
+      'user/env/*/accounts',
       'user/config/versions.yaml',
       'user/config/security-private.php',
       'user/config/plugins/api-private.php',
@@ -114,13 +127,26 @@ function provision_git_own_files() {
       'public/css.php',
       'public/files',
     ),
+    // What Grav makes again by itself; a backup leaves it out as well.
+    'grav' => array(
+      'assets',
+      'backup',
+      'cache',
+      'images',
+      'logs',
+    ),
     'platform' => array(
       // The names and aliases of the sites on this server.
       'sites/sites.php',
       'sites/all/drush/drushrc.php',
+      // A site on its way into place, or the one it replaces.
+      'sites/*.restore',
+      'sites/*.restore.tmp',
+      'sites/.*.copy',
       // The INI files BOA keeps there and the links to its shared modules.
       'sites/all/modules/boa_platform_control.ini',
       'sites/all/modules/default.boa_platform_control.ini',
+      'sites/all/modules/.ctrl.*',
       'modules/o_contrib*',
       'modules/.o_contrib*',
       // Marks of the scripts that set owners and permissions.
@@ -128,6 +154,25 @@ function provision_git_own_files() {
       'sites/all/permissions-fix*',
       'profiles/SA-CORE-2014-005-D7-fix.info',
       'profiles/core-permissions-update-fix.info',
+      // What patch leaves beside a core file it changed.
+      'includes/database/database.inc.orig',
+      'includes/database/database.inc.rej',
+      'core/modules/package_manager/src/Validator/DiskSpaceValidator.php.orig',
+      'core/lib/Drupal/Core/Logger/RfcLoggerTrait.php.new',
+    ),
+    // The page cache Boost fills and BOA empties every night.
+    'drupal7' => array(
+      'cache',
+    ),
+    // The lock of the codebase's own Drush.
+    'codebase' => array(
+      'vendor/bin/.off-drush',
+      'vendor/drush/drush/.off-drush',
+      'vendor/psr/._orig_*',
+      'vendor/psr/log/._orig_*',
+      'vendor/psr/.log.new',
+      'vendor/psr/.log.old',
+      'vendor/symfony/console/Output/Output.php.orig',
     ),
   );
 }
@@ -142,30 +187,43 @@ function provision_git_own_files() {
  *   is the folder of one site, else the folder that holds the site folders,
  *   such as 'web/sites'.
  */
-function provision_git_held_part($file, $folders) {
-  // A file on its way to one of these names, and the package the Drush lock
-  // keeps a copy of.
-  if (preg_match('#\.provision-(?:tmp|[0-9]+-[0-9]+)\z#', $file)
-    || preg_match('#^(?:.*/)?vendor/psr/\._orig_[^/]+(?=/|\z)#', $file, $match)) {
-    return isset($match[0]) ? $match[0] : $file;
+function provision_git_held_part($file, $folders, $types = array('codebase', 'platform', 'site')) {
+  // A file on its way to its name, a link about to replace one, and the files
+  // or private of a site kept after a move that did not end well.
+  if (preg_match('#\.provision-(?:tmp|[0-9]+-[0-9]+)\z#', $file)) {
+    return $file;
+  }
+  if (preg_match('#^(?:[^/]*/)*?\.[^/]+\.(?:put|mark|new|sed|lgr|lgo|rah|autosymlink-moved)\.[0-9]+\.[0-9]+(?=/|\z)#', $file, $match)) {
+    return $match[0];
   }
   static $names = array();
   foreach ($names ? array() : provision_git_own_files() as $type => $own) {
     $names[$type] = '(?:' . str_replace('\*', '[^/]*', implode('|', array_map('_provision_git_pattern', $own))) . ')(?=/|\z)';
   }
-  foreach ($folders as $folder) {
-    if ($folder === '') {
-      $patterns = array($names['site']);
+  foreach ($types as $type) {
+    if ($type === 'codebase') {
+      $starts = array('(?:[^/]*/)*?');
     }
     else {
-      // No site lives in sites/all or sites/default.
-      $patterns = array(
-        preg_quote($folder, '#') . '/(?!(?:all|default)/)[^/]+/' . $names['site'],
-        preg_quote(substr($folder, 0, -strlen('sites')), '#') . $names['platform'],
-      );
+      $starts = array();
+      $in_site = in_array($type, array('site', 'grav'), TRUE);
+      foreach ($folders as $folder) {
+        if ($folder === '') {
+          // The repository of a site itself.
+          $starts[] = $in_site ? '' : NULL;
+        }
+        elseif ($in_site) {
+          // No site lives in sites/all or sites/default, nor in the folder
+          // Textpattern makes new sites from.
+          $starts[] = preg_quote($folder, '#') . '/(?!(?:all|default|site1)/)[^/]+/';
+        }
+        else {
+          $starts[] = preg_quote(substr($folder, 0, -strlen('sites')), '#');
+        }
+      }
     }
-    foreach ($patterns as $pattern) {
-      if (preg_match('#^' . $pattern . '#', $file, $match)) {
+    foreach ($starts as $start) {
+      if ($start !== NULL && preg_match('#^' . $start . $names[$type] . '#', $file, $match)) {
         return $match[0];
       }
     }
