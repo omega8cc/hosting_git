@@ -887,7 +887,19 @@ function _provision_git_paths($git_path, $command) {
  */
 function _provision_git_some($names) {
   $more = count($names) - 20;
-  return implode(', ', array_slice($names, 0, 20)) . ($more > 0 ? ' ' . dt('and @count more', array('@count' => $more)) : '');
+  return implode(', ', array_map('_provision_git_plain', array_slice($names, 0, 20))) . ($more > 0 ? ' ' . dt('and @count more', array('@count' => $more)) : '');
+}
+
+/**
+ * A text that is no UTF-8, with its odd bytes as Git writes them.
+ *
+ * Drush hands its whole answer to the panel as one JSON text, and that is empty
+ * when a single name in it is no UTF-8.
+ */
+function _provision_git_plain($text) {
+  return preg_match('//u', $text) ? $text : preg_replace_callback('/[\x80-\xff]/', function ($byte) {
+    return sprintf('\\%03o', ord($byte[0]));
+  }, $text);
 }
 
 /**
