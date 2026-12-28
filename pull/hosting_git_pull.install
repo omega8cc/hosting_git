@@ -144,3 +144,109 @@ function hosting_git_pull_update_7302() {
   }
   _hosting_git_pull_make_secret();
 }
+
+/**
+ * Bring a stored list of the addresses that may call the webhook up to date with
+ * GitHub and Bitbucket. What a host added stays.
+ */
+function hosting_git_pull_update_7303() {
+  $stored = variable_get('hosting_git_pull_webhook_ip_acl', NULL);
+  if (!is_string($stored)) {
+    return;
+  }
+  drupal_load('module', 'hosting_git_pull');
+  module_load_include('inc', 'hosting_git_pull', 'hosting_git_pull.webhook');
+  $list = _hosting_git_pull_refresh_ip_acl($stored, hosting_git_pull_service_ips(), array(
+    'GitHub' => array('204.232.175.64/27'),
+    // Parts of 104.192.136.0/21.
+    'Bitbucket' => array('104.192.142.192/28', '104.192.143.192/28', '104.192.143.208/28'),
+  ));
+  if ($list === NULL) {
+    variable_del('hosting_git_pull_webhook_ip_acl');
+  }
+  elseif ($list !== $stored) {
+    variable_set('hosting_git_pull_webhook_ip_acl', $list);
+  }
+}
+
+/**
+ * A stored list with what is new at the services it has, without what the module
+ * no longer ships.
+ *
+ * A host's own lines stay, and so do the notes behind an address. A service that
+ * was taken off the list whole does not come back, and an empty list, which lets
+ * everybody call, stays empty.
+ *
+ * @param string $stored
+ *   The list, one address or range on a line.
+ * @param array $new
+ *   The addresses and ranges to add, by service.
+ * @param array $old
+ *   Those the module shipped before, by service. Such a line goes when it is as
+ *   the module wrote it, with no note.
+ *
+ * @return string|null
+ *   The list, or NULL when it now says what the module's own does: then none has
+ *   to be stored.
+ */
+function _hosting_git_pull_refresh_ip_acl($stored, $new, $old) {
+  $known = array_merge_recursive(hosting_git_pull_service_ips(), $old);
+  $lines = array();
+  $has = array();
+  foreach (explode("\n", rtrim($stored)) as $line) {
+    $gone = FALSE;
+    foreach ($known as $service => $ips) {
+      foreach ($ips as $ip) {
+        if (_hosting_git_pull_ip_covers($ip, $line) || _hosting_git_pull_ip_covers($line, $ip)) {
+          $has[$service] = TRUE;
+        }
+      }
+      $gone = $gone || (isset($old[$service]) && in_array(trim($line), $old[$service], TRUE));
+    }
+    // The module's own list had two ranges twice.
+    $twice = in_array($line, $lines, TRUE) && _hosting_git_pull_ip_parts($line);
+    if (!$gone && !$twice) {
+      $lines[] = $line;
+    }
+  }
+
+  foreach (array_intersect_key($new, $has) as $service => $ips) {
+    foreach ($ips as $ip) {
+      $there = FALSE;
+      foreach ($lines as $line) {
+        $there = $there || _hosting_git_pull_ip_covers($line, $ip);
+      }
+      if (!$there) {
+        $lines[] = $ip . ' ' . $service;
+      }
+    }
+  }
+  $list = implode("\n", $lines);
+  if (_hosting_git_pull_is_shipped_ip_acl($list)) {
+    return NULL;
+  }
+  return $list === rtrim($stored) ? $stored : $list;
+}
+
+/**
+ * Whether one line of the list lets every address of another line call.
+ */
+function _hosting_git_pull_ip_covers($wide, $line) {
+  $wide_parts = _hosting_git_pull_ip_parts($wide);
+  $parts = _hosting_git_pull_ip_parts($line);
+  return $wide_parts && $parts && $wide_parts[1] <= $parts[1] && hosting_git_pull_ip_match($parts[0], array($wide));
+}
+
+/**
+ * The address of a line and how many of its bits count, or FALSE for a line that
+ * is neither an address nor a range. Reads a line as hosting_git_pull_ip_match().
+ */
+function _hosting_git_pull_ip_parts($line) {
+  $words = preg_split('/[\s#,;]+/', trim($line));
+  $parts = explode('/', $words[0], 2);
+  $net = @inet_pton($parts[0]);
+  if ($net === FALSE || (isset($parts[1]) && !ctype_digit($parts[1]))) {
+    return FALSE;
+  }
+  return array($parts[0], isset($parts[1]) ? (int) $parts[1] : 8 * strlen($net));
+}

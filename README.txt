@@ -54,9 +54,3 @@ Besides via the Frontend you can also add e.g. a platform via the commandline.
       drush @hostmaster hosting-import @platform_core7x
 
 Note the three Git related options in the provision-save command above.
-
-
-CAVEATS
-=======
-
-In the ip addess access control list IPv6 addresses are NOT supported with a CIDR suffix.

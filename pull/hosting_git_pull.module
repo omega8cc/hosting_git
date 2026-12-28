@@ -200,13 +200,14 @@ function hosting_git_pull_form_alter(&$form, &$form_state, $form_id) {
     $form['pullhook']['hosting_git_pull_webhook_ip_acl'] = array(
       '#type' => 'textarea',
       '#title' => t('Control Access by IP'),
-      '#default_value' => variable_get('hosting_git_pull_webhook_ip_acl', HOSTING_GIT_WEBHOOK_DEFAULT_ALLOWED_IPS),
-      '#rows' => 6,
+      '#default_value' => variable_get('hosting_git_pull_webhook_ip_acl', _hosting_git_pull_shipped_ip_acl()),
+      '#rows' => 12,
     );
 
     // Add some help text on what to fill in.
     $items = array();
     $items[] = t('Enter the IP addresses that are allowed to trigger a "Pull Code" task. You may specify address ranges using CIDR notation (e.g. 192.168.1.0/24 or 2001:db8::/32).');
+    $items[] = t('The list the panel comes with has the addresses GitHub and Bitbucket call from. As long as nothing in it is changed, an upgrade of the panel keeps it up to date.');
     $items[] = t("Your local computer's IP address is %ip.", array('%ip' => ip_address()));
 
     // Show the last IP used to call our webhook. To make adding it easier.
@@ -236,7 +237,14 @@ function hosting_git_pull_form_alter(&$form, &$form_state, $form_id) {
 }
 
 function hosting_git_pull_settings_form_submit(&$form, &$form_state) {
-  variable_set('hosting_git_pull_webhook_ip_acl', $form_state['values']['hosting_git_pull_webhook_ip_acl']);
+  $list = $form_state['values']['hosting_git_pull_webhook_ip_acl'];
+  // The list as it comes is not stored: a stored one hides a newer one.
+  if (_hosting_git_pull_is_shipped_ip_acl($list)) {
+    variable_del('hosting_git_pull_webhook_ip_acl');
+  }
+  else {
+    variable_set('hosting_git_pull_webhook_ip_acl', $list);
+  }
 }
 
 /**
@@ -471,10 +479,110 @@ function _hosting_git_pull_last_call_text($record) {
 }
 
 /**
+ * Where GitHub and Bitbucket call from after a push, as they publish it:
+ * https://api.github.com/meta, the part "hooks", and
+ * https://ip-ranges.atlassian.com, the entries with the product "bitbucket" and
+ * the direction "egress". A range that lies inside another one is left out.
+ *
+ * The addresses of the services' build machines are left out on purpose: a host
+ * whose own builds call the webhook adds them in the panel's settings.
+ *
+ * A change here needs an update as well, for the lists that hosts have stored:
+ * see _hosting_git_pull_refresh_ip_acl().
+ *
+ * @return array
+ *   Lists of addresses and ranges by the name of the service.
+ */
+function hosting_git_pull_service_ips() {
+  return array(
+    'GitHub' => array(
+      '9.234.98.160/28',
+      '9.234.98.176/28',
+      '9.234.106.48/28',
+      '140.82.112.0/20',
+      '143.55.64.0/20',
+      '185.199.108.0/22',
+      '192.30.252.0/22',
+      '2606:50c0::/32',
+      '2a0a:a440::/29',
+    ),
+    'Bitbucket' => array(
+      '3.208.100.243',
+      '13.52.5.96/28',
+      '13.200.41.128/25',
+      '13.236.8.224/28',
+      '18.136.214.96/28',
+      '18.184.99.224/28',
+      '18.185.129.8',
+      '18.234.32.224/28',
+      '18.246.31.224/28',
+      '44.216.119.79',
+      '52.29.151.190',
+      '52.59.89.40',
+      '52.215.192.224/28',
+      '104.192.136.0/21',
+      '185.166.140.0/22',
+      '2401:1d80:3000::/36',
+      '2406:da18:809:e04::/64',
+      '2406:da18:809:e05::/64',
+      '2406:da18:809:e06::/64',
+      '2406:da1c:1e0:a204::/64',
+      '2406:da1c:1e0:a205::/64',
+      '2406:da1c:1e0:a206::/64',
+      '2600:1f14:824:304::/64',
+      '2600:1f14:824:305::/64',
+      '2600:1f14:824:306::/64',
+      '2600:1f18:2146:e304::/64',
+      '2600:1f18:2146:e305::/64',
+      '2600:1f18:2146:e306::/64',
+      '2600:1f1c:cc5:2304::/64',
+      '2600:1f1c:cc5:2305::/64',
+      '2a05:d014:f99:dd04::/64',
+      '2a05:d014:f99:dd05::/64',
+      '2a05:d014:f99:dd06::/64',
+      '2a05:d018:34d:5804::/64',
+      '2a05:d018:34d:5805::/64',
+      '2a05:d018:34d:5806::/64',
+    ),
+  );
+}
+
+/**
+ * The list of allowed addresses as it comes: one on a line, its service behind.
+ */
+function _hosting_git_pull_shipped_ip_acl() {
+  $lines = array();
+  foreach (hosting_git_pull_service_ips() as $service => $ips) {
+    foreach ($ips as $ip) {
+      $lines[] = $ip . ' ' . $service;
+    }
+  }
+  return implode("\n", $lines);
+}
+
+/**
+ * Whether a list says the same as the one that comes with the module.
+ */
+function _hosting_git_pull_is_shipped_ip_acl($list) {
+  $left = array();
+  foreach (hosting_git_pull_service_ips() as $service => $ips) {
+    $left += array_fill_keys($ips, $service);
+  }
+  foreach (array_filter(array_map('trim', explode("\n", $list)), 'strlen') as $line) {
+    $words = explode(' ', $line, 2);
+    if (!isset($left[$words[0]]) || (isset($words[1]) && $words[1] !== $left[$words[0]])) {
+      return FALSE;
+    }
+    unset($left[$words[0]]);
+  }
+  return !$left;
+}
+
+/**
  * The IP addresses and ranges that may call, or an empty list for everybody.
  */
 function _hosting_git_pull_allowed_ips() {
-  return array_filter(array_map('trim', explode("\n", variable_get('hosting_git_pull_webhook_ip_acl', HOSTING_GIT_WEBHOOK_DEFAULT_ALLOWED_IPS))));
+  return array_filter(array_map('trim', explode("\n", variable_get('hosting_git_pull_webhook_ip_acl', _hosting_git_pull_shipped_ip_acl()))));
 }
 
 /**
