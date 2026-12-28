@@ -991,7 +991,8 @@ function _provision_git_commit($git_path, $git_url, $chosen = TRUE) {
  *
  * The lock of a codebase's own Drush closes three. "git reset --hard" stops at the
  * first of them, with every file behind it as it was. What Git cannot see it
- * takes for unchanged here, so the folders stay closed and are not touched.
+ * takes for unchanged here, so the folders stay closed and are not touched. Files
+ * that were added and never committed are gone by then: Git deletes first.
  */
 function _provision_git_reset_beside($git_path) {
   if (!drush_shell_cd_and_exec($git_path, 'git reset -q')) {
@@ -1023,7 +1024,9 @@ function drush_provision_git_reset() {
     drush_log(dt("Git could not reset !path.\n!errors", array('!path' => $repo_path, '!errors' => $said)), 'warning');
   }
   else {
-    drush_log(dt('Git repository reset.'), 'ok');
+    drush_log($done ? dt('Git repository reset.') : dt('Git repository reset file by file, as Git could not do it whole: !why. What lies in a folder it cannot enter stayed as it is.', array(
+      '!why' => preg_match('/^(?:fatal|error): (.+)$/m', $said, $match) ? $match[1] : trim($said),
+    )), 'ok');
     if (file_exists($repo_path . '/.gitmodules')) {
       if (drush_shell_cd_and_exec($repo_path, 'git submodule foreach \'git reset --hard\'')) {
         drush_log(dt('Git submodules reset.'), 'ok');
