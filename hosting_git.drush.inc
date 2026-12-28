@@ -183,6 +183,10 @@ function hosting_git_hosting_git_checkout_task_rollback($task, $data) {
  */
 function hosting_git_hosting_git_pull_task_rollback($task, $data) {
   _hosting_git_record_ref($task, $data);
+  // The pull gave back to Git what BOA had changed in the code, and failed after.
+  if (!empty($data['context']['git_pull_touched'])) {
+    _hosting_git_verify_site_platform($task);
+  }
 }
 
 /**

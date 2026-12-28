@@ -1,6 +1,17 @@
 <?php
 
 /**
+ * What the panel's pull calls itself in Git's reflog, so that its own rebase is
+ * known from a person's.
+ */
+define('PROVISION_GIT_PULL_ACTION', 'panel Git pull');
+
+/**
+ * Where a pull that stopped keeps which commits met, in the .git folder.
+ */
+define('PROVISION_GIT_PULL_MET', 'panel-pull-met.json');
+
+/**
  * Implementation of hook_drush_command().
  */
 function provision_git_pull_drush_command() {
@@ -86,31 +97,48 @@ function _provision_git_gone_words($branch, $merge) {
 
 /**
  * Implements the provision-git-pull command.
+ *
+ * In this order:
+ * 1. what was open before: it is never ended here;
+ * 2. whether the pull can work, asked before anything is reset;
+ * 3. whether the same two commits have met before;
+ * 4. the reset, or what BOA had changed put back;
+ * 5. where the code stands then;
+ * 6. the pull, with a name for Git and words of its own in the reflog;
+ * 7. when it stopped: its own rebase undone, a look, what met kept, the words.
  */
 function drush_provision_git_pull() {
   $repo_path = drush_get_option('repo_path');
   $target = d()->name;
+  $force = drush_get_option('reset') == TRUE;
 
-  // Before anything is reset or put back. While a rebase or a merge is open the
-  // reset at least takes the conflict marks out of the files.
-  if (!provision_git_open_work($repo_path . '/.git') && ($why = _provision_git_pull_refusal($repo_path)) !== '') {
+  $before = provision_git_open_work($repo_path . '/.git');
+  $why = $before ? _provision_git_pull_open_refusal($repo_path, $before) : _provision_git_pull_refusal($repo_path);
+  if (!$before && $why === '') {
+    $why = _provision_git_pull_met_before($repo_path);
+  }
+  if ($why !== '') {
     drush_set_error('DRUSH_PROVISION_GIT_PULL_FAILED', $why);
     _provision_git_update_git_meta_data();
     return;
   }
 
+  // What BOA had changed is Git's again from here on: the panel's Verify makes
+  // it anew, also after a pull that fails.
+  drush_set_option('git_pull_touched', 1);
   // Only git reset --hard if option says so.
-  if (drush_get_option('reset') == TRUE) {
+  if ($force) {
     provision_backend_invoke($target, 'provision-git-reset');
   }
   else {
     _provision_git_put_back($repo_path);
   }
 
+  $was = _provision_git_stand($repo_path);
   // Execute git pull --rebase
   // @TODO: make rebase optional as well??  Haven't thought this through yet.
   // The mode of a file is BOA's on this server, not a change of the owner's.
-  if (_provision_git_exec_with($repo_path, 'git -c core.fileMode=false pull --rebase', _provision_git_committer($repo_path))) {
+  if (_provision_git_exec_with($repo_path, 'git -c core.fileMode=false pull --rebase', array('GIT_REFLOG_ACTION' => PROVISION_GIT_PULL_ACTION) + _provision_git_committer($repo_path))) {
     drush_log(dt('Git repository !path pulled.', array('!path' => $repo_path)), 'ok');
     drush_log(implode("\n", drush_shell_exec_output()), 'ok');
 
@@ -123,14 +151,233 @@ function drush_provision_git_pull() {
     }
   }
   else {
-    $errors = implode("\n", drush_shell_exec_output());
-    list($type, $branch) = _provision_git_where($repo_path);
-    if ($type === 'branch' && ($follows = _provision_git_follows($repo_path, $branch)) && _provision_git_remote_commit($repo_path, $follows[0], $follows[1]) === '') {
-      $errors = _provision_git_gone_words($branch, $follows[1]) . "\n" . $errors;
+    $said = implode("\n", drush_shell_exec_output());
+    $words = '';
+    if ($before) {
+      $words = _provision_git_open_way_out($repo_path, $before);
     }
-    drush_set_error('DRUSH_PROVISION_GIT_PULL_FAILED', dt("Git pull failed in !path.\nThe specific errors are below:\n!errors", array('!path' => $repo_path, '!errors' => $errors)));
+    elseif (provision_git_open_work($repo_path . '/.git') && _provision_git_rebase_of($repo_path) === 'panel') {
+      $words = _provision_git_pull_undo($repo_path, $was, $force, $said);
+    }
+    elseif ($was['branch'] !== '' && ($follows = _provision_git_follows($repo_path, $was['branch'])) && _provision_git_remote_commit($repo_path, $follows[0], $follows[1]) === '') {
+      $words = _provision_git_gone_words($was['branch'], $follows[1]);
+    }
+    else {
+      $words = _provision_git_pull_written($repo_path, $was, $said);
+    }
+    drush_set_error('DRUSH_PROVISION_GIT_PULL_FAILED', ($words === '' ? '' : $words . "\n") . dt("Git pull failed in !path.\nThe specific errors are below:\n!errors", array('!path' => $repo_path, '!errors' => $said)));
   }
   _provision_git_update_git_meta_data();
+}
+
+/**
+ * Where the code stands before a pull, and which files differ from its commit.
+ */
+function _provision_git_stand($git_path) {
+  drush_shell_cd_and_exec($git_path, 'git -c core.fileMode=false update-index -q --refresh');
+  $differ = drush_shell_cd_and_exec($git_path, 'git -c core.fileMode=false -c core.quotePath=false diff-index --name-only HEAD --') ? drush_shell_exec_output() : array();
+  return array(
+    'branch' => _provision_git_answer($git_path, 'git symbolic-ref -q HEAD', '#^refs/heads/(\S+)\z#'),
+    'commit' => _provision_git_answer($git_path, 'git rev-parse -q --verify HEAD', '/^([0-9a-f]{40,64})\z/'),
+    'differ' => $differ,
+  );
+}
+
+/**
+ * Who began the rebase that is open: 'panel', 'pull' for one that reads like a
+ * pull of the panel before it had words of its own, 'person', or an empty string
+ * when Git has kept no line of it.
+ */
+function _provision_git_rebase_of($git_path) {
+  foreach (array('rebase-merge', 'rebase-apply') as $folder) {
+    $owner = @fileowner("$git_path/.git/$folder");
+    if ($owner !== FALSE && function_exists('posix_geteuid') && $owner !== posix_geteuid()) {
+      return 'person';
+    }
+  }
+  $start = _provision_git_answer($git_path, 'git reflog show --format=%gs HEAD --', '/^(.*\(start\)):/');
+  $known = array('' => '', PROVISION_GIT_PULL_ACTION . ' (start)' => 'panel', 'pull --rebase (start)' => 'pull');
+  return isset($known[$start]) ? $known[$start] : 'person';
+}
+
+/**
+ * Why a pull leaves a repository alone where something is open, or an empty
+ * string. A pull over an open merge can work.
+ */
+function _provision_git_pull_open_refusal($git_path, $open) {
+  if ($open[0] === 'series of patches' || ($open[0] === 'rebase' && _provision_git_rebase_of($git_path) === 'person')) {
+    return dt('A !kind is open in this repository, and it was not begun by a pull of the panel, so there is nothing to pull.', array('!kind' => $open[0])) . ' ' . dt('Nothing was changed.') . "\n" . _provision_git_open_way_out($git_path, $open);
+  }
+  return '';
+}
+
+/**
+ * How somebody ends what is open, on the command line.
+ */
+function _provision_git_open_way_out($git_path, $open) {
+  $words = dt('In !path a !kind is open.', array('!path' => $git_path, '!kind' => $open[0])) . ' ';
+  if ($open[0] === 'rebase' && _provision_git_answer($git_path, 'git symbolic-ref -q HEAD', '#^(refs/heads/\S+)\z#') !== '') {
+    // The branch was checked out again since: to undo the rebase would set it
+    // back to where that began.
+    return $words . dt('The code is on a branch again: "git rebase --quit" ends it there and moves nothing.');
+  }
+  if ($lost = _provision_git_lost_commits($git_path, $git_path . '/.git', '')) {
+    $words .= dt('Commits stand there that are on no branch, on no tag and not in the repository: !count. The command "git branch a-new-name" keeps them.', array('!count' => $lost)) . ' ';
+  }
+  return $words . dt('Finish it on the command line, or undo it there with "!undo".', array('!undo' => $open[1]));
+}
+
+/**
+ * What Git has noted of the open rebase, by the name of the note.
+ */
+function _provision_git_rebase_part($git_path, $name) {
+  foreach (array('rebase-merge', 'rebase-apply') as $folder) {
+    $file = "$git_path/.git/$folder/$name";
+    if (is_file($file)) {
+      return trim((string) file_get_contents($file));
+    }
+  }
+  return '';
+}
+
+/**
+ * Undo the rebase this pull began, and say what stopped it.
+ */
+function _provision_git_pull_undo($git_path, $was, $force, $said) {
+  $number = '/^([0-9a-f]{40,64})\z/';
+  $files = _provision_git_paths($git_path, 'git diff --name-only --diff-filter=U -z');
+  $files = $files ? array_values(array_unique($files)) : array();
+  $commit = _provision_git_answer($git_path, 'git rev-parse -q --verify REBASE_HEAD', $number);
+  $theirs = _provision_git_rebase_part($git_path, 'onto');
+
+  if (!_provision_git_undo_rebase($git_path, $was)) {
+    return dt('The pull stopped half way, and undoing it failed: the code of !path stands between two states. Run "git rebase --abort" there on the command line, or ask your host.', array('!path' => $git_path)) . "\n" . implode("\n", drush_shell_exec_output());
+  }
+  $stands = $force
+    ? dt('The code is on the branch !branch again, on the commit it stood on. Changes that were not committed were thrown away by the reset before the pull.', array('!branch' => $was['branch']))
+    : dt('The code is on the branch !branch again, as it was.', array('!branch' => $was['branch']));
+  if (!$files) {
+    return dt('Git stopped while it put the commits of this server on top of the new code, though no file has met. The pull was undone.') . ' ' . $stands . ' ' . dt("Git's own reason is below.");
+  }
+  $met = array('branch' => $was['branch'], 'mine' => $was['commit'], 'theirs' => $theirs, 'commit' => $commit, 'files' => $files);
+  if (preg_match($number, $theirs)) {
+    @file_put_contents($git_path . '/.git/' . PROVISION_GIT_PULL_MET, json_encode($met));
+  }
+  return _provision_git_met_words($git_path, $met) . ' ' . dt('The pull was undone.') . ' ' . $stands . "\n" . _provision_git_met_way_on($met);
+}
+
+/**
+ * Go back from an open rebase to the branch and the commit it began on.
+ *
+ * Not "git rebase --abort": it looks at every file, and fails half way where the
+ * lock of the codebase's own Drush has closed a folder. These three touch only
+ * what differs.
+ *
+ * @return bool
+ *   Whether the code stands where it stood, with nothing open.
+ */
+function _provision_git_undo_rebase($git_path, $was) {
+  $stash = _provision_git_rebase_part($git_path, 'autostash');
+  $ref = provision_git_quote('refs/heads/' . $was['branch']);
+  if ($was['branch'] === '' || $was['commit'] === '' || _provision_git_answer($git_path, 'git rev-parse -q --verify ' . $ref, '/^([0-9a-f]{40,64})\z/') !== $was['commit']
+    || !drush_shell_cd_and_exec($git_path, 'git -c core.fileMode=false reset --merge ' . $was['commit'])
+    || !drush_shell_cd_and_exec($git_path, 'git rebase --quit')
+    || !drush_shell_cd_and_exec($git_path, "git symbolic-ref -m '" . PROVISION_GIT_PULL_ACTION . " (undone)' HEAD " . $ref)) {
+    return FALSE;
+  }
+  // Changes Git had put aside by a setting of the owner's. It keeps them on its
+  // list when they do not fit any more.
+  if ($stash !== '' && !drush_shell_cd_and_exec($git_path, 'git stash pop --index') && !drush_shell_cd_and_exec($git_path, 'git stash pop')) {
+    drush_log(dt("Changes that were not committed are on Git's stash list, as they could not be put back: \"git stash pop\" brings them.\n!errors", array('!errors' => implode("\n", drush_shell_exec_output()))), 'warning');
+  }
+  $now = _provision_git_stand($git_path);
+  return $now['branch'] === $was['branch'] && $now['commit'] === $was['commit'] && !provision_git_open_work($git_path . '/.git');
+}
+
+/**
+ * Why a pull would stop at the same place again, or an empty string.
+ *
+ * A pull that stops writes the new code into the files and takes it out again. A
+ * site that is pulled every minute would show that to its visitors each time.
+ */
+function _provision_git_pull_met_before($git_path) {
+  $note = $git_path . '/.git/' . PROVISION_GIT_PULL_MET;
+  $met = is_file($note) ? json_decode((string) file_get_contents($note), TRUE) : NULL;
+  if (!is_array($met) || !isset($met['branch'], $met['mine'], $met['theirs'], $met['commit'], $met['files'])) {
+    return '';
+  }
+  $now = _provision_git_stand($git_path);
+  if ($now['branch'] !== $met['branch'] || $now['commit'] !== $met['mine']) {
+    @unlink($note);
+    return '';
+  }
+  $follows = _provision_git_follows($git_path, $now['branch']);
+  if (!$follows || _provision_git_remote_commit($git_path, $follows[0], $follows[1]) !== $met['theirs']) {
+    // Something new, or no answer: the pull finds out by itself.
+    return '';
+  }
+  return _provision_git_met_words($git_path, $met) . ' ' . dt('Nothing new has come since the last pull stopped there, so this one did not begin. Nothing was changed.') . "\n" . _provision_git_met_way_on($met);
+}
+
+/**
+ * Which files met, and which commit of this server.
+ */
+function _provision_git_met_words($git_path, $met) {
+  $date = _provision_git_answer($git_path, 'git log -1 --date=iso --format=%cd ' . $met['commit'], '/^(\d\d\d\d-\d\d-\d\d \d\d:\d\d)/');
+  return dt('These files were changed in a commit of this server and in the code that was pushed, in the same place: !files. The commit is !commit of !date, !message.', array(
+    '!files' => _provision_git_some($met['files']),
+    '!commit' => substr($met['commit'], 0, 10),
+    '!date' => $date,
+    '!message' => _provision_git_typed($git_path, $met['commit']),
+  ));
+}
+
+/**
+ * What somebody typed for a commit. Each commit of the panel has the same first
+ * line, and the typed ones between two lines of signs.
+ */
+function _provision_git_typed($git_path, $commit) {
+  $lines = drush_shell_cd_and_exec($git_path, 'git log -1 --format=%B ' . $commit) ? array_values(array_filter(array_map('trim', drush_shell_exec_output()), 'strlen')) : array();
+  if ($lines && $lines[0] === 'Provision Git Commit') {
+    $signs = array_keys(preg_grep('/^={5,}\z/', $lines));
+    $lines = $signs ? array_slice($lines, $signs[0] + 1, isset($signs[1]) ? $signs[1] - $signs[0] - 1 : NULL) : array();
+    // Without a message the signs stand before the name alone.
+    $lines = $lines && strpos($lines[0], 'Committed by user ') === 0 ? array() : $lines;
+  }
+  return $lines ? '"' . $lines[0] . '"' : dt('without a message');
+}
+
+/**
+ * How somebody brings the two together.
+ */
+function _provision_git_met_way_on($met) {
+  if (!_provision_git_can_push(d()->repo_url)) {
+    return dt('Bring the two together on the command line.') . ' ' . _provision_git_no_push_words();
+  }
+  return dt('To bring the two together: run Git checkout with a new name, "Create a new branch." and "Push the new branch." checked. Merge that branch into !branch in the repository, with a merge commit: do not squash or rebase it, or the same files meet again. Then run Git checkout with the name !branch and "Create a new branch." unchecked, and Git pull.', array('!branch' => $met['branch']));
+}
+
+/**
+ * That a pull has left part of the new code behind, or an empty string.
+ *
+ * Git writes the files one by one and stops at the first it cannot write, with
+ * no rebase open.
+ */
+function _provision_git_pull_written($git_path, $was, $said) {
+  if (!preg_match("/unable to (?:unlink old|create file) '?([^':\n]+)'?:/", $said, $match)) {
+    return '';
+  }
+  $now = _provision_git_stand($git_path);
+  $written = array_diff($now['differ'], $was['differ']);
+  // A new file is not Git's yet. It was not there before, or Git had refused.
+  if (drush_shell_cd_and_exec($git_path, "git -c core.quotePath=false diff --name-only --diff-filter=A HEAD '@{upstream}' --")) {
+    foreach (drush_shell_exec_output() as $file) {
+      if (is_file($git_path . '/' . $file)) {
+        $written[] = $file;
+      }
+    }
+  }
+  return $written ? dt('Git could not write in the folder !folder. Part of the pushed code is on the disk, and the rest is not: !files.', array('!folder' => dirname($match[1]), '!files' => _provision_git_some(array_values(array_unique($written))))) : '';
 }
 
 /**
