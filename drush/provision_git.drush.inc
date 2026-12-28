@@ -1216,6 +1216,57 @@ function _provision_git_answer($git_path, $command, $pattern) {
 }
 
 /**
+ * Run a command with variables in its environment, and in its alone.
+ */
+function _provision_git_exec_with($git_path, $command, $variables) {
+  $before = array();
+  foreach ($variables as $name => $value) {
+    $before[$name] = getenv($name);
+    putenv("$name=$value");
+  }
+  $done = drush_shell_cd_and_exec($git_path, $command);
+  foreach ($before as $name => $value) {
+    putenv($value === FALSE ? $name : "$name=$value");
+  }
+  return $done;
+}
+
+/**
+ * Who puts the commits of this server on top of pulled code, where Git knows
+ * nobody.
+ *
+ * What was committed here and not pushed is made anew by a pull, and Git wants a
+ * name for who does that. An account of BOA has none.
+ *
+ * @return array
+ *   Variables for the environment of the pull, empty when it needs none. Not for
+ *   a command line: whoever may push has written what stands in a commit.
+ */
+function _provision_git_committer($git_path) {
+  if (drush_shell_cd_and_exec($git_path, 'git var GIT_COMMITTER_IDENT')
+    || !drush_shell_cd_and_exec($git_path, "git log -1 --format='name %cn%nmail %ce' '@{upstream}..HEAD' --")) {
+    return array();
+  }
+  $last = array();
+  foreach (drush_shell_exec_output() as $line) {
+    // A blank at the end of a line does not come through.
+    if (preg_match('/^(name|mail) ?(.*)\z/s', $line, $match)) {
+      $last[$match[1]] = $match[2];
+    }
+  }
+  if (!isset($last['name'], $last['mail'])) {
+    // Every commit is in the repository: none is made anew.
+    return array();
+  }
+  $who = array('GIT_COMMITTER_NAME' => $last['name'], 'GIT_COMMITTER_EMAIL' => $last['mail']);
+  if (!_provision_git_exec_with($git_path, 'git var GIT_COMMITTER_IDENT', $who)) {
+    // Empty, or of signs alone that Git takes out of a name.
+    $who = array('GIT_COMMITTER_NAME' => 'Aegir', 'GIT_COMMITTER_EMAIL' => 'aegir@' . d('hostmaster')->uri);
+  }
+  return $who;
+}
+
+/**
  * Where the code of a repository stands.
  *
  * @param string $git_path

@@ -110,7 +110,7 @@ function drush_provision_git_pull() {
   // Execute git pull --rebase
   // @TODO: make rebase optional as well??  Haven't thought this through yet.
   // The mode of a file is BOA's on this server, not a change of the owner's.
-  if (drush_shell_cd_and_exec($repo_path, 'git -c core.fileMode=false pull --rebase')) {
+  if (_provision_git_exec_with($repo_path, 'git -c core.fileMode=false pull --rebase', _provision_git_committer($repo_path))) {
     drush_log(dt('Git repository !path pulled.', array('!path' => $repo_path)), 'ok');
     drush_log(implode("\n", drush_shell_exec_output()), 'ok');
 
