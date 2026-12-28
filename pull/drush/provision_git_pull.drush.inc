@@ -300,6 +300,26 @@ function _provision_git_undo_rebase($git_path, $was) {
 }
 
 /**
+ * The note of what met, or an empty array.
+ *
+ * Its values go into commands and into the log, and a file can be changed by
+ * others. A note that is not as _provision_git_pull_undo() writes it is removed.
+ */
+function _provision_git_pull_met_read($note) {
+  $met = is_file($note) ? json_decode((string) file_get_contents($note), TRUE) : NULL;
+  $good = isset($met['branch'], $met['files']) && provision_git_ref_is_valid($met['branch'])
+    && is_array($met['files']) && $met['files'] && count(array_filter($met['files'], 'provision_git_file_is_valid')) === count($met['files']);
+  foreach (array('mine', 'theirs', 'commit') as $name) {
+    $good = $good && isset($met[$name]) && is_string($met[$name]) && preg_match('/^[0-9a-f]{40,64}\z/', $met[$name]);
+  }
+  if (!$good) {
+    @unlink($note);
+    return array();
+  }
+  return $met;
+}
+
+/**
  * Why a pull would stop at the same place again, or an empty string.
  *
  * A pull that stops writes the new code into the files and takes it out again. A
@@ -307,8 +327,8 @@ function _provision_git_undo_rebase($git_path, $was) {
  */
 function _provision_git_pull_met_before($git_path) {
   $note = $git_path . '/.git/' . PROVISION_GIT_PULL_MET;
-  $met = is_file($note) ? json_decode((string) file_get_contents($note), TRUE) : NULL;
-  if (!is_array($met) || !isset($met['branch'], $met['mine'], $met['theirs'], $met['commit'], $met['files'])) {
+  $met = _provision_git_pull_met_read($note);
+  if (!$met) {
     return '';
   }
   $now = _provision_git_stand($git_path);
