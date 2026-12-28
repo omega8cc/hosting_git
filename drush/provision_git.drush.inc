@@ -1216,7 +1216,7 @@ function _provision_git_answer($git_path, $command, $pattern) {
 }
 
 /**
- * Run a command with variables in its environment, and in its alone.
+ * Run a command with variables in the environment of that command alone.
  */
 function _provision_git_exec_with($git_path, $command, $variables) {
   $before = array();
