@@ -87,6 +87,13 @@ function hosting_git_pull_permission() {
  * Implements hook_form().
  */
 function hosting_task_git_pull_form($node) {
+  if (($where = hosting_git_no_branch_words($node)) !== '') {
+    $form['no_branch'] = array(
+      '#type' => 'item',
+      '#weight' => -10,
+      '#markup' => $where . ' ' . t('There is nothing to pull, and this task will stop. Run Git checkout with the name of a branch.'),
+    );
+  }
 
   $form['reset_hard'] = array(
     '#title' => t('Force: Reset --hard before pulling?'),

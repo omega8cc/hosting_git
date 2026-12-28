@@ -53,6 +53,19 @@ function drush_provision_git_checkout($git_ref) {
     return drush_set_error('DRUSH_PROVISION_GIT_CHECKOUT_FAILED', dt("Git checkout failed: !git_ref is not a name Git accepts for a branch, a tag or a commit.", array('!git_ref' => json_encode($git_ref))));
   }
 
+  // Commits that hang on no branch go with the checkout, and nobody finds them
+  // again. A new branch takes them along.
+  $top = drush_get_option('repo_path', $path);
+  if (!drush_get_option('branch') && _provision_git_open_work($top) === ''
+    && _provision_git_answer($path, 'git symbolic-ref -q HEAD', '#^(refs/heads/\S+)\z#') === '') {
+    $lost = (int) _provision_git_answer($path, 'git rev-list --count HEAD --not --branches --tags --remotes', '/^(\d+)\z/');
+    if ($lost > 0) {
+      drush_set_error('DRUSH_PROVISION_GIT_CHECKOUT_FAILED', dt('The code stands on no branch, and commits made there are on no branch, on no tag and not in the repository: !count. This checkout would lose them. Nothing was changed. Run Git checkout with a new name first, and check "Create a new branch.".', array('!count' => $lost)));
+      _provision_git_update_git_meta_data();
+      return;
+    }
+  }
+
   // Only git reset --hard if option says so.
   if (drush_get_option('reset') == TRUE) {
     provision_process("git reset --hard", $path);
@@ -65,6 +78,12 @@ function drush_provision_git_checkout($git_ref) {
   if (drush_get_option('branch')) {
     $command = "git checkout -b $git_ref_arg";
   }
+  elseif (!drush_shell_cd_and_exec($path, 'git show-ref -q --verify ' . provision_git_quote("refs/heads/$git_ref"))
+    && drush_shell_cd_and_exec($path, 'git show-ref -q --verify ' . provision_git_quote("refs/remotes/origin/$git_ref"))) {
+    // A branch of the repository that is not on this server yet. By its short
+    // name Git would go to a tag that is called the same.
+    $command = "git checkout -b $git_ref_arg --track " . provision_git_quote("refs/remotes/origin/$git_ref");
+  }
   else {
     $command = "git checkout $git_ref_arg --";
   }
@@ -75,8 +94,12 @@ function drush_provision_git_checkout($git_ref) {
   // Only a new branch is pushed. The form hides "Push the new branch" when
   // none is made, but its value stays on.
   if (drush_get_option('branch') && drush_get_option('push') && !drush_get_error()) {
-    // By its full name: a tag can have the same one.
-    provision_process('git push --set-upstream origin ' . provision_git_quote("refs/heads/$git_ref"), $path);
+    if (_provision_git_can_push(d()->repo_url)) {
+      _provision_git_push_branch($path);
+    }
+    else {
+      drush_log(_provision_git_no_push_words(), 'warning');
+    }
   }
 }
 

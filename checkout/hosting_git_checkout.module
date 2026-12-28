@@ -69,9 +69,10 @@ function hosting_task_git_checkout_form($node) {
 
   $form['reset_hard'] = array(
     '#title' => t('Run <code>git reset --hard</code> before checkout?'),
-    '#description' => t("Revert all uncommitted changes before creating or changing the branch"),
+    '#description' => t('Revert all uncommitted changes before creating or changing the branch. Not needed for a new branch: that keeps your changes.'),
     '#type' => 'checkbox',
-    '#default_value' => TRUE,
+    // Off where a new branch is what the form is opened for.
+    '#default_value' => !isset($_GET['create']) && hosting_git_no_branch_words($node) === '',
   );
 
   $form['branch'] = array(

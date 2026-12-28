@@ -70,7 +70,7 @@ function hosting_task_git_tag_form($node) {
 
   $form['checkout'] = array(
     '#title' => t('Checkout Tag'),
-    '#description' => t("When done creating the tag, check it out so the code stays at this tag."),
+    '#description' => t('When done creating the tag, check it out so the code stays at this tag. The code then stands on no branch: Git pull, an automatic one too, and Git commit wait until a Git checkout brings it back to a branch.'),
     '#type' => 'checkbox',
     '#weight' => 4,
     '#default_value' => TRUE,

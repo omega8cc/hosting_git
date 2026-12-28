@@ -63,6 +63,14 @@ function hosting_git_commit_task_access($node) {
 function hosting_task_git_commit_form($node) {
   global $user;
 
+  if (($where = hosting_git_no_branch_words($node)) !== '') {
+    $form['no_branch'] = array(
+      '#type' => 'item',
+      '#weight' => -10,
+      '#markup' => $where . ' ' . t('This task will stop, as a commit here would be lost at the next Git checkout. Run Git checkout first: with a new name, "Create a new branch." checked, and "Run git reset --hard before checkout?" unchecked, which keeps your changes.'),
+    );
+  }
+
   $form['files'] = array(
     '#type' => 'textarea',
     '#title' => t('Files to commit'),

@@ -404,6 +404,24 @@ function hosting_git_branch($node) {
 }
 
 /**
+ * That the code stands on no branch, as a sentence for the forms of the tasks, or
+ * an empty string. Safe HTML.
+ *
+ * The task finds out by itself when it runs; this is for who opens its form.
+ */
+function hosting_git_no_branch_words($node) {
+  $branch = hosting_git_branch($node);
+  $type = isset($node->git['git_ref_type']) ? $node->git['git_ref_type'] : '';
+  if (is_string($branch) || ($branch === NULL && !in_array($type, array('tag', 'commit'), TRUE))) {
+    return '';
+  }
+  if ($type === 'tag') {
+    return t('The code stands on the tag @name, not on a branch.', array('@name' => $node->git['git_ref']));
+  }
+  return t('The code stands on no branch.');
+}
+
+/**
  * The docroot of a platform: the path of its root below its repository folder.
  *
  * hosting_git_node_submit() stores the platform path as the repository folder

@@ -909,6 +909,10 @@ function _provision_git_commit($git_path, $git_url, $chosen = TRUE) {
   if (empty($git_path) || !file_exists($git_path . '/.git/config')) {
     return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt('Git repository not found in: !path', array('!path' => $git_path)));
   }
+  $why = _provision_git_commit_refusal($git_path, $git_url, drush_get_option('git_ref_known', d()->git_ref));
+  if ($why !== '') {
+    return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', $why);
+  }
 
   $files = provision_git_file_list(drush_get_option('files', ''));
   $push = drush_get_option('push', FALSE);
@@ -978,16 +982,12 @@ function _provision_git_commit($git_path, $git_url, $chosen = TRUE) {
   if ($push) {
 
     // Do a little pre-check to ensure we don't hang at http password.
-    $git_url = parse_url($git_url);
-    $scheme = isset($git_url['scheme']) ? $git_url['scheme'] : '';
-    if (($scheme == 'http' || $scheme == 'https') && empty($git_url['pass'])) {
-      drush_log('http git url detected, with no password. Unable to push to this repository.', 'warning');
+    if (!_provision_git_can_push($git_url)) {
+      drush_log(_provision_git_no_push_words(), 'warning');
       return;
     }
-    else {
-      provision_process("git push", $git_path, 'Pushing code to remote repository...');
-      _provision_git_show_status($git_path);
-    }
+    _provision_git_push_branch($git_path);
+    _provision_git_show_status($git_path);
   }
 }
 
@@ -1255,6 +1255,139 @@ function _provision_git_where($git_path, $name = '') {
 }
 
 /**
+ * What is open in a repository and how it is undone, or an empty string.
+ */
+function _provision_git_open_work($git_path) {
+  $names = array(
+    'rebase-merge' => 'git rebase --abort',
+    'rebase-apply' => 'git rebase --abort',
+    'MERGE_HEAD' => 'git merge --abort',
+    'CHERRY_PICK_HEAD' => 'git cherry-pick --abort',
+    'REVERT_HEAD' => 'git revert --abort',
+  );
+  foreach ($names as $name => $undo) {
+    if (file_exists($git_path . '/.git/' . $name)) {
+      return $undo;
+    }
+  }
+  return '';
+}
+
+/**
+ * Whether the panel can push to an address: not over http without a password,
+ * where Git would wait for one.
+ */
+function _provision_git_can_push($git_url) {
+  $url = parse_url((string) $git_url);
+  $scheme = isset($url['scheme']) ? $url['scheme'] : '';
+  return !in_array($scheme, array('http', 'https'), TRUE) || !empty($url['pass']);
+}
+
+/**
+ * Why nothing can be committed where the code stands, or an empty string.
+ *
+ * A commit on no branch is on nothing that is kept: the next checkout of a
+ * branch takes it off the disk, and it can never be pushed.
+ *
+ * @param string $git_path
+ *   The top folder of the repository.
+ * @param string $git_url
+ *   The address it is pushed to.
+ * @param string $name
+ *   The name the panel has for where the code stands.
+ * @param string $platform
+ *   The name of the platform, when the task runs on a site and commits in the
+ *   repository of its platform before it has changed anything.
+ */
+function _provision_git_commit_refusal($git_path, $git_url, $name, $platform = '') {
+  if (_provision_git_answer($git_path, 'git symbolic-ref -q HEAD', '#^refs/heads/(\S+)\z#') !== '') {
+    return '';
+  }
+  $kept = $platform === '' ? dt('Nothing was committed, and your files are as they were.') : dt('Nothing was updated.');
+  if (($undo = _provision_git_open_work($git_path)) !== '') {
+    return dt('A merge or a rebase is open in this repository, and Git stands on no branch meanwhile.') . ' ' . $kept . ' '
+      . dt('Finish it on the command line, or undo it there with "!undo". Do not start a new branch now: that would leave it half way.', array('!undo' => $undo));
+  }
+  list($type, $ref) = _provision_git_where($git_path, $name);
+  if ($type === '') {
+    return '';
+  }
+  $code = $platform === '' ? dt('The code') : dt('The code of the platform !name', array('!name' => $platform));
+  $words = $type === 'tag' ? dt('!code stands on the tag !ref and on no branch', array('!code' => $code, '!ref' => $ref))
+    : dt('!code stands on the commit !ref, which has no tag, and on no branch', array('!code' => $code, '!ref' => $ref));
+  $words .= ': ' . dt('a commit here would be lost at the next Git checkout.') . ' ' . $kept . ' '
+    . ($platform === '' ? dt('Run Git checkout first') : dt('Run Git checkout on the platform first')) . ': ';
+  if (_provision_git_can_push($git_url)) {
+    $words .= dt('type a new name, check "Create a new branch." and "Push the new branch.", and leave "Run git reset --hard before checkout?" unchecked, as it throws your changes away. Then run this task again.');
+  }
+  else {
+    $words .= dt('type a new name, check "Create a new branch.", and leave "Push the new branch." and "Run git reset --hard before checkout?" unchecked: the second throws your changes away. Then run this task again.')
+      . ' ' . _provision_git_no_push_words();
+  }
+  return $words;
+}
+
+/**
+ * What to do when the panel cannot push to the address of a repository.
+ */
+function _provision_git_no_push_words() {
+  return dt('The panel cannot push to this repository: its address starts with http and has no password in it. Use its SSH address, or push from a shell.');
+}
+
+/**
+ * The commit a branch has in a repository elsewhere.
+ *
+ * @return string|bool
+ *   Its number, an empty string when there is no such branch, or FALSE when the
+ *   repository did not answer: drush_shell_exec_output() has why.
+ */
+function _provision_git_remote_commit($git_path, $remote, $ref) {
+  // Without a line for it, it is not there: this ends well either way.
+  if (!drush_shell_cd_and_exec($git_path, 'git ls-remote -- ' . provision_git_quote($remote) . ' ' . provision_git_quote($ref))) {
+    return FALSE;
+  }
+  foreach (drush_shell_exec_output() as $line) {
+    if (preg_match('/^([0-9a-f]{40,64})\s+(\S+)\z/', trim($line), $match) && $match[2] === $ref) {
+      return $match[1];
+    }
+  }
+  return '';
+}
+
+/**
+ * Push the branch the code stands on.
+ *
+ * One with a counterpart goes by a plain "git push", as Git is set up. One
+ * without is made in the repository under its own name, when there is none of
+ * that name yet: somebody else's is never moved.
+ */
+function _provision_git_push_branch($git_path) {
+  $branch = _provision_git_answer($git_path, 'git symbolic-ref -q HEAD', '#^refs/heads/(\S+)\z#');
+  $set = $branch === '';
+  foreach (array("branch.$branch.merge", "branch.$branch.pushRemote", 'remote.pushDefault') as $name) {
+    $set = $set || _provision_git_answer($git_path, 'git config --get ' . provision_git_quote($name), '/^(.+)\z/') !== '';
+  }
+  if ($set || _provision_git_answer($git_path, 'git config --get remote.origin.url', '/^(.+)\z/') === '') {
+    provision_process('git push', $git_path, 'Pushing code to remote repository...');
+    return;
+  }
+
+  $ref = "refs/heads/$branch";
+  $there = _provision_git_remote_commit($git_path, 'origin', $ref);
+  if ($there === FALSE) {
+    drush_set_error('DRUSH_PROVISION_GIT_PUSH_FAILED', dt("The repository did not answer, so nothing was pushed. The branch !branch and its commits are on this server.\n!errors", array('!branch' => $branch, '!errors' => implode("\n", drush_shell_exec_output()))));
+    return;
+  }
+  if ($there !== '' && $there !== _provision_git_answer($git_path, 'git rev-parse -q --verify HEAD', '/^([0-9a-f]{40,64})\z/')) {
+    drush_set_error('DRUSH_PROVISION_GIT_PUSH_FAILED', dt('The repository has a branch !branch already, on another commit, and the one on this server does not follow it. Nothing was pushed, and your commits are on this server. Run Git checkout with another name, and check "Create a new branch." and "Push the new branch.".', array('!branch' => $branch)));
+    return;
+  }
+  drush_log($there === '' ? dt('The branch !branch is not in the repository yet: it is made there.', array('!branch' => $branch)) : dt('The branch !branch is in the repository already, on this commit: the one on this server follows it from now on.', array('!branch' => $branch)), 'ok');
+  // By its full name: a tag can have the same one.
+  provision_process('git push --set-upstream origin ' . provision_git_quote($ref), $git_path, 'Pushing code to remote repository...');
+}
+
+/**
  * Update the drush context with the git_url, the current git_ref and its kind.
  *
  * @param string $name
@@ -1374,6 +1507,22 @@ function provision_git_drush_init() {
 function provision_git_provision_services() {
   provision_git_register_autoload();
   return array('git' => NULL);
+}
+
+/**
+ * Implements drush_hook_COMMAND_validate().
+ *
+ * Before a feature is written into the code of the platform: afterwards the
+ * commit could only be refused.
+ */
+function drush_provision_git_provision_features_update_all_validate() {
+  if (d()->type === 'site' && drush_get_option('commit') && file_exists(d()->platform->repo_path . '/.git/config')) {
+    $platform = preg_replace('/^@(?:platform_)?/', '', d()->platform->name);
+    $why = _provision_git_commit_refusal(d()->platform->repo_path, d()->platform->repo_url, d()->platform->git_ref, $platform);
+    if ($why !== '') {
+      return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', $why);
+    }
+  }
 }
 
 /**
