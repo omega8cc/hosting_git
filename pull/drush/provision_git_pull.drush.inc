@@ -58,8 +58,9 @@ function drush_provision_git_pull() {
     }
   }
   else {
-    return drush_set_error('DRUSH_PROVISION_GIT_PULL_FAILED', dt("Git pull failed in !path.\nThe specific errors are below:\n!errors", array('!path' => $repo_path, '!errors' => implode("\n", drush_shell_exec_output()))));
+    drush_set_error('DRUSH_PROVISION_GIT_PULL_FAILED', dt("Git pull failed in !path.\nThe specific errors are below:\n!errors", array('!path' => $repo_path, '!errors' => implode("\n", drush_shell_exec_output()))));
   }
+  _provision_git_update_git_meta_data();
 }
 
 /**
@@ -68,5 +69,6 @@ function drush_provision_git_pull() {
  * After pull, run a full hostmaster verify task to ensure git metadata is saved.
  */
 function hosting_git_post_hosting_git_pull_task($task, $data) {
+  _hosting_git_record_ref($task, $data);
   _hosting_git_verify_site_platform($task);
 }

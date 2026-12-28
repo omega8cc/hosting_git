@@ -54,7 +54,7 @@ function hosting_task_git_checkout_form($node) {
   $form['current_git_ref'] = array(
     '#type' => 'item',
     '#title' => t('Current Git Reference'),
-    '#markup' => check_plain($node->git['git_ref']),
+    '#markup' => hosting_git_ref_words($node),
     '#field_prefix' => '<code>',
     '#field_suffix' => '</code>',
     '#description' => t('The current git reference for this !type.', array('!type' => $node->type)),

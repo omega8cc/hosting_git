@@ -12,6 +12,7 @@ define('HOSTING_GIT_WEBHOOK_STATUS_NOT_AUTOMATIC', 5);
 define('HOSTING_GIT_WEBHOOK_STATUS_WAITING', 6);
 define('HOSTING_GIT_WEBHOOK_STATUS_NOT_ENABLED', 7);
 define('HOSTING_GIT_WEBHOOK_STATUS_NOT_QUEUED', 8);
+define('HOSTING_GIT_WEBHOOK_STATUS_NO_BRANCH', 9);
 
 /**
  * Implements hook_menu().
@@ -110,7 +111,7 @@ function hosting_git_form_alter(&$form, &$form_state, $form_id) {
       $form['git']['git_ref_display'] = array(
         '#type' => 'item',
         '#title' => 'Branch or tag name',
-        '#markup' => isset($node->git['git_ref']) ? check_plain($node->git['git_ref']) : 'master',
+        '#markup' => hosting_git_ref_words($node),
         '#description' => 'Use a checkout task to change this value.',
       );
 
@@ -252,20 +253,21 @@ function hosting_git_node_update($node) {
     // only: keep the stored branch and docroot, never reset them to defaults.
     // An unverified node's form sends its own values, and leaves the path out
     // when the docroot is cleared: those stay the form's.
-    if (!empty($node->nid) && !empty($node->verified)) {
-      $stored = db_query('SELECT repo_url, repo_path, repo_docroot, git_ref FROM {hosting_git} WHERE nid = :nid', array(':nid' => $node->nid))->fetchAssoc();
-      if ($stored) {
-        if (!isset($node->git)) {
-          $node->git = array();
-        }
-        foreach ($stored as $key => $value) {
-          if (!isset($node->git[$key])) {
-            $node->git[$key] = $value;
-          }
+    $stored = empty($node->nid) ? FALSE : db_query('SELECT repo_url, repo_path, repo_docroot, git_ref, git_ref_type FROM {hosting_git} WHERE nid = :nid', array(':nid' => $node->nid))->fetchAssoc();
+    if ($stored && !empty($node->verified)) {
+      if (!isset($node->git)) {
+        $node->git = array();
+      }
+      foreach ($stored as $key => $value) {
+        if (!isset($node->git[$key])) {
+          $node->git[$key] = $value;
         }
       }
     }
     _hosting_git_node_load_defaults($node);
+    // Only a task finds out what the name is a name of, and writes it by itself.
+    // A save keeps it with that name, and another name has none yet.
+    $node->git['git_ref_type'] = $stored && $stored['git_ref'] === (string) $node->git['git_ref'] ? $stored['git_ref_type'] : '';
 
     db_merge('hosting_git')
       ->key(array('nid' => $node->nid))
@@ -274,6 +276,7 @@ function hosting_git_node_update($node) {
         'repo_path' => $node->git['repo_path'],
         'repo_docroot' => $node->git['repo_docroot'],
         'git_ref' => $node->git['git_ref'],
+        'git_ref_type' => $node->git['git_ref_type'],
       ))
       ->execute();
   }
@@ -300,6 +303,8 @@ function hosting_git_node_load($nodes, $types) {
 
         $node->git['repo_url'] = $result->repo_url;
         $node->git['git_ref'] = $result->git_ref;
+        // Not there before update 7303 has run.
+        $node->git['git_ref_type'] = isset($result->git_ref_type) ? $result->git_ref_type : '';
         $node->git['repo_path'] = $result->repo_path;
         $node->git['repo_docroot'] = $result->repo_docroot;
 
@@ -338,6 +343,64 @@ function _hosting_git_node_load_defaults(&$node) {
   if (!isset($node->git['git_ref'])) {
     $node->git['git_ref'] = 'master';
   }
+
+  if (!isset($node->git['git_ref_type'])) {
+    $node->git['git_ref_type'] = '';
+  }
+}
+
+/**
+ * Where the code of a site or platform stands, in words, as safe HTML.
+ */
+function hosting_git_ref_words($node) {
+  $name = isset($node->git['git_ref']) ? (string) $node->git['git_ref'] : 'master';
+  $type = isset($node->git['git_ref_type']) ? $node->git['git_ref_type'] : '';
+  if ($type === 'tag') {
+    return t('@name (a tag, not a branch)', array('@name' => $name));
+  }
+  if ($type === 'commit') {
+    return $name === '' ? t('no branch: a commit without a tag') : t('no branch: a commit without a tag, last on @name', array('@name' => $name));
+  }
+  return check_plain($name);
+}
+
+/**
+ * The folder of the repository of a site or platform.
+ */
+function _hosting_git_repository($node) {
+  if ($node->type == 'platform') {
+    return !empty($node->git['repo_path']) ? $node->git['repo_path'] : $node->publish_path;
+  }
+  $platform = node_load($node->platform);
+  // A platform can be registered by the folder above its docroot.
+  return $platform ? _hosting_platform_docroot($platform->publish_path) . '/sites/' . $node->title : '';
+}
+
+/**
+ * The branch the code of a site or platform stands on, from its repository.
+ *
+ * No git command is run: HEAD is a small file. The panel's own record can be
+ * behind, when somebody has worked in the shell.
+ *
+ * @return string|bool|null
+ *   FALSE when it stands on no branch. NULL when that cannot be told here, or
+ *   when a rebase or a merge is open: then a task has to find out.
+ */
+function hosting_git_branch($node) {
+  $git = _hosting_git_repository($node) . '/.git/';
+  if (!@is_file($git . 'HEAD')) {
+    return NULL;
+  }
+  $head = (string) @file_get_contents($git . 'HEAD', FALSE, NULL, 0, 1024);
+  if (preg_match('#^ref: refs/heads/(\S+)\s*\z#', $head, $match)) {
+    return $match[1];
+  }
+  foreach (array('rebase-merge', 'rebase-apply', 'MERGE_HEAD') as $open) {
+    if (@file_exists($git . $open)) {
+      return NULL;
+    }
+  }
+  return preg_match('/^[0-9a-f]{40,64}\s*\z/', $head) ? FALSE : NULL;
 }
 
 /**
@@ -396,7 +459,7 @@ function hosting_git_node_view($node) {
       );
     }
 
-    $ref = $node->git['git_ref'] ? check_plain($node->git['git_ref']) : t('Pending Verification');
+    $ref = $node->git['git_ref'] ? hosting_git_ref_words($node) : t('Pending Verification');
     $node->content['info']['git_ref'] = array(
       '#type' => 'item',
       '#title' => t('Git reference'),

@@ -369,7 +369,26 @@ function _hosting_git_pull_node_load_defaults($node) {
 function hosting_pull_queue($count) {
 
   foreach (_hosting_git_pull_queue_nids() as $nid) {
-    _hosting_git_pull_add_task($nid);
+    // On no branch a pull can only fail, each time anew.
+    $node = node_load($nid);
+    if ($node && hosting_git_branch($node) !== FALSE) {
+      _hosting_git_pull_add_task($nid);
+    }
+  }
+}
+
+/**
+ * Implements hook_node_view().
+ */
+function hosting_git_pull_node_view($node) {
+  if (!empty($node->git['repo_url']) && isset($node->git['pull_method']) && in_array($node->git['pull_method'], array(HOSTING_GIT_PULL_QUEUE, HOSTING_GIT_PULL_CALLBACK))
+    && isset($node->git['git_ref_type']) && in_array($node->git['git_ref_type'], array('tag', 'commit'), TRUE)) {
+    $node->content['info']['git_pull_waits'] = array(
+      '#type' => 'item',
+      '#title' => t('Automatic Git pull'),
+      '#weight' => 100,
+      '#markup' => t('waits until a Git checkout brings the code back to a branch'),
+    );
   }
 }
 
@@ -479,6 +498,7 @@ function _hosting_git_pull_last_call_text($record) {
     HOSTING_GIT_WEBHOOK_STATUS_WAITING => t('a Git pull was waiting already'),
     HOSTING_GIT_WEBHOOK_STATUS_NOT_ENABLED => t('refused, the site or platform was not enabled'),
     HOSTING_GIT_WEBHOOK_STATUS_NOT_QUEUED => t('the Git pull could not be queued'),
+    HOSTING_GIT_WEBHOOK_STATUS_NO_BRANCH => t('ignored, the code stands on a tag or a commit and not on a branch'),
   );
   return t('@time from @ip: @result.', array(
     '@time' => format_date($record->last_call, 'short'),

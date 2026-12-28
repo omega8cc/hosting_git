@@ -66,8 +66,15 @@ function _hosting_git_pull_call($target, $code) {
     _hosting_git_pull_end_old_address($node->nid);
   }
 
+  $branch = hosting_git_branch($node);
+  if ($branch === FALSE) {
+    _hosting_git_pull_record_call($node->nid, HOSTING_GIT_WEBHOOK_STATUS_NO_BRANCH);
+    return array('200 OK', t('The code stands on no branch: nothing to pull.'));
+  }
+  if ($branch === NULL) {
+    $branch = isset($node->git['git_ref']) ? $node->git['git_ref'] : '';
+  }
   $branches = _hosting_git_pull_pushed_branches();
-  $branch = isset($node->git['git_ref']) ? $node->git['git_ref'] : '';
   if (is_array($branches) && !in_array($branch, $branches, TRUE)) {
     _hosting_git_pull_record_call($node->nid, HOSTING_GIT_WEBHOOK_STATUS_OTHER_REF);
     return array('200 OK', t('The push was to another branch: nothing to pull.'));

@@ -41,9 +41,16 @@ function hosting_git_schema() {
         'default' => '',
       ),
       'git_ref' => array(
-        'description' => 'The current git branch or tag.',
+        'description' => 'The current git branch or tag; on a commit without a tag, the last one.',
         'type' => 'varchar',
         'length' => 255,
+        'not null' => TRUE,
+        'default' => '',
+      ),
+      'git_ref_type' => array(
+        'description' => 'Where the code stands: branch, tag or commit. Empty until a task has read it.',
+        'type' => 'varchar',
+        'length' => 16,
         'not null' => TRUE,
         'default' => '',
       ),
@@ -96,4 +103,20 @@ function hosting_git_update_7302() {
     }
   }
   return t('Restored the docroot of @count Git platform(s).', array('@count' => $restored));
+}
+
+/**
+ * Remember whether the code of a site or platform stands on a branch, a tag or a
+ * commit. The next Verify or Git task finds out.
+ */
+function hosting_git_update_7303() {
+  if (!db_field_exists('hosting_git', 'git_ref_type')) {
+    db_add_field('hosting_git', 'git_ref_type', array(
+      'description' => 'Where the code stands: branch, tag or commit. Empty until a task has read it.',
+      'type' => 'varchar',
+      'length' => 16,
+      'not null' => TRUE,
+      'default' => '',
+    ));
+  }
 }

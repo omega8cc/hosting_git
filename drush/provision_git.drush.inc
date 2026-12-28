@@ -216,6 +216,7 @@ function drush_provision_git_push() {
  */
 function drush_provision_git_commit() {
   _provision_git_commit(drush_get_option('repo_path'), d()->repo_url);
+  _provision_git_update_git_meta_data();
 }
 
 /**
@@ -1170,6 +1171,17 @@ function drush_provision_git_post_provision_verify() {
 }
 
 /**
+ * Implements drush_hook_post_COMMAND().
+ *
+ * No Verify follows an Install, and a site can be made from a tag.
+ */
+function drush_provision_git_post_provision_install() {
+  if (d()->type === 'site' && d()->deploy_from_git) {
+    _provision_git_update_git_meta_data();
+  }
+}
+
+/**
  * Implements drush_hook_post_COMMAND() for provision-delete command.
  *
  * If repo path is different from root, delete it.
@@ -1185,9 +1197,70 @@ function drush_provision_git_post_provision_delete() {
 }
 
 /**
- * Update the drush context with the git_url and current git_ref.
+ * The first line of what a git command prints that has a certain form.
+ *
+ * What Git warns of comes in the same output, so a line is taken by its form.
+ *
+ * @return string
+ *   The first group of the pattern, or an empty string.
  */
-function _provision_git_update_git_meta_data() {
+function _provision_git_answer($git_path, $command, $pattern) {
+  if (drush_shell_cd_and_exec($git_path, $command)) {
+    foreach (drush_shell_exec_output() as $line) {
+      if (preg_match($pattern, trim($line), $match)) {
+        return $match[1];
+      }
+    }
+  }
+  return '';
+}
+
+/**
+ * Where the code of a repository stands.
+ *
+ * @param string $git_path
+ *   The top folder of the repository.
+ * @param string $name
+ *   The tag that was just checked out, or the name the panel has. Several tags
+ *   can stand on one commit, and Git does not keep which of them was meant.
+ *
+ * @return array
+ *   What it is, 'branch', 'tag' or 'commit', and its name; for a commit without
+ *   a tag the first figures of its number. Two empty strings while a rebase is
+ *   open, as Git then stands on no branch for a time, and when Git gives no
+ *   answer.
+ */
+function _provision_git_where($git_path, $name = '') {
+  if (file_exists($git_path . '/.git/rebase-merge') || file_exists($git_path . '/.git/rebase-apply')) {
+    return array('', '');
+  }
+  // The full name: a tag can have the same one.
+  $branch = _provision_git_answer($git_path, 'git symbolic-ref -q HEAD', '#^refs/heads/(\S+)\z#');
+  if ($branch !== '') {
+    return array('branch', $branch);
+  }
+  $number = '/^([0-9a-f]{40,64})\z/';
+  $head = _provision_git_answer($git_path, 'git rev-parse -q --verify HEAD', $number);
+  if ($head === '') {
+    return array('', '');
+  }
+  // A person may have typed tags/v1.
+  $name = is_string($name) ? preg_replace('#^(?:refs/)?tags/#', '', $name) : '';
+  if ($name !== '' && provision_git_ref_is_valid($name)
+    && _provision_git_answer($git_path, 'git rev-parse -q --verify ' . provision_git_quote('refs/tags/' . $name . '^{commit}'), $number) === $head) {
+    return array('tag', $name);
+  }
+  $tag = _provision_git_answer($git_path, 'git describe --tags --exact-match', '/^(\S+)\z/');
+  return $tag !== '' ? array('tag', $tag) : array('commit', substr($head, 0, 10));
+}
+
+/**
+ * Update the drush context with the git_url, the current git_ref and its kind.
+ *
+ * @param string $name
+ *   The tag this task has checked out, when it did.
+ */
+function _provision_git_update_git_meta_data($name = '') {
   if (in_array(d()->type, array('site', 'platform'))) {
 
     switch (d()->type) {
@@ -1205,6 +1278,7 @@ function _provision_git_update_git_meta_data() {
     if (!file_exists($repo_path . '/.git/config')) {
       drush_set_option('repo_url', '');
       drush_set_option('git_ref', '');
+      drush_set_option('git_ref_type', '');
       return;
     }
 
@@ -1214,10 +1288,14 @@ function _provision_git_update_git_meta_data() {
     }
     // The branch first: its newest commit may have a tag, and a pull or a call
     // from the Git host follows the branch. On a tag there is no branch.
-    if (drush_shell_cd_and_exec($repo_path, 'git symbolic-ref -q HEAD || git describe --tags --exact-match')) {
-      $temp_git_ref = str_replace('refs/heads/', '',drush_shell_exec_output());
-      $git_ref = (!empty($temp_git_ref) && is_string($temp_git_ref)) ? trim($temp_git_ref) : $temp_git_ref;
-      drush_set_option('git_ref', $git_ref);
+    list($type, $git_ref) = _provision_git_where($repo_path, $name !== '' ? $name : drush_get_option('git_ref_known', d()->git_ref));
+    if ($type !== '') {
+      drush_set_option('git_ref_type', $type);
+      // On a commit without a tag the name stays the last one: a new clone of
+      // the code needs a name that Git can clone.
+      if ($type !== 'commit') {
+        drush_set_option('git_ref', $git_ref);
+      }
     }
   }
 }

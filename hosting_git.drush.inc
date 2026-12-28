@@ -68,6 +68,12 @@ function drush_hosting_git_pre_hosting_task($task) {
   // Force the repository path.
   // Otherwise git climbs the tree to find a platform dir under git control.
   $task->options['force_repo_path_as_toplevel'] = TRUE;
+
+  // The name the panel has for where the code stands. The one in the alias is
+  // of the last Verify.
+  if (!empty($task->ref->git['repo_url']) && !empty($task->ref->git['git_ref'])) {
+    $task->options['git_ref_known'] = $task->ref->git['git_ref'];
+  }
 }
 
 /**
@@ -131,6 +137,78 @@ function hosting_git_post_hosting_verify_task($task, $data) {
     if (isset($context['repo_path'])) {
       $node->git['repo_path'] = $context['repo_path'];
     }
+    _hosting_git_record_ref($task, $data);
+  }
+}
+
+/**
+ * Implements hook_post_hosting_TASK_TYPE_task().
+ */
+function hosting_git_post_hosting_install_task($task, $data) {
+  if (!empty($task->ref->git['repo_url'])) {
+    _hosting_git_record_ref($task, $data);
+  }
+}
+
+/**
+ * Implements hook_post_hosting_TASK_TYPE_task().
+ */
+function hosting_git_post_hosting_git_commit_task($task, $data) {
+  _hosting_git_record_ref($task, $data);
+}
+
+/**
+ * Implements hook_hosting_TASK_TYPE_task_rollback().
+ */
+function hosting_git_hosting_git_commit_task_rollback($task, $data) {
+  _hosting_git_record_ref($task, $data);
+}
+
+/**
+ * Implements hook_hosting_TASK_TYPE_task_rollback().
+ */
+function hosting_git_hosting_git_tag_task_rollback($task, $data) {
+  _hosting_git_record_ref($task, $data);
+}
+
+/**
+ * Implements hook_hosting_TASK_TYPE_task_rollback().
+ */
+function hosting_git_hosting_git_checkout_task_rollback($task, $data) {
+  _hosting_git_record_ref($task, $data);
+}
+
+/**
+ * Implements hook_hosting_TASK_TYPE_task_rollback().
+ */
+function hosting_git_hosting_git_pull_task_rollback($task, $data) {
+  _hosting_git_record_ref($task, $data);
+}
+
+/**
+ * Write down where the code stands, as the answer of a task has it.
+ *
+ * Also after a task that failed: a tag is checked out before it is pushed. The
+ * columns alone are written, as a saved site or platform queues a Verify.
+ */
+function _hosting_git_record_ref($task, $data) {
+  $context = isset($data['context']) && is_array($data['context']) ? $data['context'] : array();
+  if (empty($context['git_ref_type']) || !in_array($context['git_ref_type'], array('branch', 'tag', 'commit'), TRUE)) {
+    return;
+  }
+  $git = array('git_ref_type' => $context['git_ref_type']);
+  // On a commit the last name stays; the answer then has the alias's own.
+  if ($git['git_ref_type'] !== 'commit' && !empty($context['git_ref']) && is_string($context['git_ref'])) {
+    $git['git_ref'] = $context['git_ref'];
+  }
+  db_update('hosting_git')
+    ->fields($git)
+    ->condition('nid', $task->ref->nid)
+    ->execute();
+  entity_get_controller('node')->resetCache(array($task->ref->nid));
+  // For a hook that saves the site or platform after this one.
+  foreach ($git as $name => $value) {
+    $task->ref->git[$name] = $value;
   }
 }
 

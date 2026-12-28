@@ -72,6 +72,15 @@ function drush_provision_git_tag($git_tag = '') {
       provision_process("git push origin $git_tag_arg", $path, 'Pushing tag...');
     }
 
-    _provision_git_update_git_meta_data();
+    _provision_git_update_git_meta_data(drush_get_option('checkout', FALSE) ? $git_tag : '');
   }
+}
+
+/**
+ * Implements hook_post_hosting_TASK_TYPE_task().
+ *
+ * No Verify: a tag changes no code.
+ */
+function hosting_git_post_hosting_git_tag_task($task, $data) {
+  _hosting_git_record_ref($task, $data);
 }

@@ -70,7 +70,7 @@ function drush_provision_git_checkout($git_ref) {
   }
 
   provision_process($command, $path);
-  _provision_git_update_git_meta_data();
+  _provision_git_update_git_meta_data($git_ref);
 
   // Only a new branch is pushed. The form hides "Push the new branch" when
   // none is made, but its value stays on.
@@ -86,5 +86,6 @@ function drush_provision_git_checkout($git_ref) {
  * After checkout, run a full hostmaster verify task to ensure git metadata is saved.
  */
 function hosting_git_post_hosting_git_checkout_task($task, $data) {
+  _hosting_git_record_ref($task, $data);
   _hosting_git_verify_site_platform($task);
 }
