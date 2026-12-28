@@ -253,7 +253,8 @@ function hosting_git_node_update($node) {
     // only: keep the stored branch and docroot, never reset them to defaults.
     // An unverified node's form sends its own values, and leaves the path out
     // when the docroot is cleared: those stay the form's.
-    $stored = empty($node->nid) ? FALSE : db_query('SELECT repo_url, repo_path, repo_docroot, git_ref, git_ref_type FROM {hosting_git} WHERE nid = :nid', array(':nid' => $node->nid))->fetchAssoc();
+    $columns = 'repo_url, repo_path, repo_docroot, git_ref' . (_hosting_git_has_ref_type() ? ', git_ref_type' : '');
+    $stored = empty($node->nid) ? FALSE : db_query("SELECT $columns FROM {hosting_git} WHERE nid = :nid", array(':nid' => $node->nid))->fetchAssoc();
     if ($stored && !empty($node->verified)) {
       if (!isset($node->git)) {
         $node->git = array();
@@ -267,7 +268,7 @@ function hosting_git_node_update($node) {
     _hosting_git_node_load_defaults($node);
     // Only a task finds out what the name is a name of, and writes it by itself.
     // A save keeps it with that name, and another name has none yet.
-    $node->git['git_ref_type'] = $stored && $stored['git_ref'] === (string) $node->git['git_ref'] ? $stored['git_ref_type'] : '';
+    $node->git['git_ref_type'] = isset($stored['git_ref_type']) && $stored['git_ref'] === (string) $node->git['git_ref'] ? $stored['git_ref_type'] : '';
 
     db_merge('hosting_git')
       ->key(array('nid' => $node->nid))
@@ -276,10 +277,23 @@ function hosting_git_node_update($node) {
         'repo_path' => $node->git['repo_path'],
         'repo_docroot' => $node->git['repo_docroot'],
         'git_ref' => $node->git['git_ref'],
-        'git_ref_type' => $node->git['git_ref_type'],
-      ))
+      ) + (_hosting_git_has_ref_type() ? array('git_ref_type' => $node->git['git_ref_type']) : array()))
       ->execute();
   }
+}
+
+/**
+ * Whether the table has the column for what a reference is a name of.
+ *
+ * Not before update 7303 has run: a site or platform that is saved until then,
+ * by the update of another module for one, must not fail on it.
+ */
+function _hosting_git_has_ref_type() {
+  $there = &drupal_static(__FUNCTION__);
+  if (!isset($there)) {
+    $there = db_field_exists('hosting_git', 'git_ref_type');
+  }
+  return $there;
 }
 
 

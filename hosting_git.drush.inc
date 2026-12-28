@@ -196,10 +196,13 @@ function _hosting_git_record_ref($task, $data) {
   if (empty($context['git_ref_type']) || !in_array($context['git_ref_type'], array('branch', 'tag', 'commit'), TRUE)) {
     return;
   }
-  $git = array('git_ref_type' => $context['git_ref_type']);
+  $git = _hosting_git_has_ref_type() ? array('git_ref_type' => $context['git_ref_type']) : array();
   // On a commit the last name stays; the answer then has the alias's own.
-  if ($git['git_ref_type'] !== 'commit' && !empty($context['git_ref']) && is_string($context['git_ref'])) {
+  if ($context['git_ref_type'] !== 'commit' && !empty($context['git_ref']) && is_string($context['git_ref'])) {
     $git['git_ref'] = $context['git_ref'];
+  }
+  if (!$git) {
+    return;
   }
   db_update('hosting_git')
     ->fields($git)

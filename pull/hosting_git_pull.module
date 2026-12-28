@@ -476,10 +476,13 @@ function _hosting_git_pull_old_code($node) {
  * From now on only the address of today works.
  */
 function _hosting_git_pull_end_old_address($nid) {
-  db_update('hosting_git_pull')
-    ->fields(array('old_address' => 0))
-    ->condition('nid', $nid)
-    ->execute();
+  // The column comes with update 7302, and a site may be renamed before it.
+  if (db_field_exists('hosting_git_pull', 'old_address')) {
+    db_update('hosting_git_pull')
+      ->fields(array('old_address' => 0))
+      ->condition('nid', $nid)
+      ->execute();
+  }
 }
 
 /**

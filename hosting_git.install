@@ -118,5 +118,6 @@ function hosting_git_update_7303() {
       'not null' => TRUE,
       'default' => '',
     ));
+    drupal_static_reset('_hosting_git_has_ref_type');
   }
 }
