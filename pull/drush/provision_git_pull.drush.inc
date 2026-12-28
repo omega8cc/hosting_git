@@ -123,9 +123,12 @@ function drush_provision_git_pull() {
     return;
   }
 
-  // What BOA had changed is Git's again from here on: the panel's Verify makes
-  // it anew, also after a pull that fails.
-  drush_set_option('git_pull_touched', 1);
+  // What BOA had changed is Git's again from here on. The panel's Verify makes it
+  // anew, and this tells it to when the pull fails.
+  $given = _provision_git_stand($repo_path);
+  if ($given['differ']) {
+    drush_set_option('git_pull_touched', 1);
+  }
   // Only git reset --hard if option says so.
   if ($force) {
     provision_backend_invoke($target, 'provision-git-reset');
@@ -244,6 +247,8 @@ function _provision_git_rebase_part($git_path, $name) {
  * Undo the rebase this pull began, and say what stopped it.
  */
 function _provision_git_pull_undo($git_path, $was, $force, $said) {
+  // The files that went and came have the modes Git gives.
+  drush_set_option('git_pull_touched', 1);
   $number = '/^([0-9a-f]{40,64})\z/';
   $files = _provision_git_paths($git_path, 'git diff --name-only --diff-filter=U -z');
   $files = $files ? array_values(array_unique($files)) : array();
@@ -376,6 +381,9 @@ function _provision_git_pull_written($git_path, $was, $said) {
         $written[] = $file;
       }
     }
+  }
+  if ($written) {
+    drush_set_option('git_pull_touched', 1);
   }
   return $written ? dt('Git could not write in the folder !folder. Part of the pushed code is on the disk, and the rest is not: !files.', array('!folder' => dirname($match[1]), '!files' => _provision_git_some(array_values(array_unique($written))))) : '';
 }
