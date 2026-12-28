@@ -2,8 +2,8 @@
 
 /**
  * @file
- * What a Git name, a docroot and a repository address may be, and which files
- * of a site's folder never go into a commit.
+ * What a Git name, a docroot and a repository address may be, which files of a
+ * site's folder never go into a commit, and what can be open in a repository.
  *
  * Read by the panel's forms and by the Drush commands alike, so both give the
  * same answer. Plain functions only: no Drupal or Drush call belongs here.
@@ -55,6 +55,33 @@ function provision_git_url_is_valid($url) {
 function provision_git_file_is_valid($file) {
   return is_string($file) && $file !== '' && $file[0] !== '/' && strpos($file, "\0") === FALSE
     && !in_array('..', explode('/', $file), TRUE);
+}
+
+/**
+ * What is open in a repository, half way: a rebase, a merge or the like.
+ *
+ * @param string $git
+ *   Its .git folder.
+ *
+ * @return array
+ *   The word for it and the command that undoes it, or an empty array.
+ */
+function provision_git_open_work($git) {
+  $marks = array(
+    // Before the folder it lies in, which a rebase can have as well.
+    'rebase-apply/applying' => array('series of patches', 'git am --abort'),
+    'rebase-merge' => array('rebase', 'git rebase --abort'),
+    'rebase-apply' => array('rebase', 'git rebase --abort'),
+    'MERGE_HEAD' => array('merge', 'git merge --abort'),
+    'CHERRY_PICK_HEAD' => array('cherry-pick', 'git cherry-pick --abort'),
+    'REVERT_HEAD' => array('revert', 'git revert --abort'),
+  );
+  foreach ($marks as $mark => $open) {
+    if (@file_exists($git . '/' . $mark)) {
+      return $open;
+    }
+  }
+  return array();
 }
 
 /**

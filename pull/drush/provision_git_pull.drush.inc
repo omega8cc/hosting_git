@@ -55,7 +55,7 @@ function _provision_git_pull_refusal($git_path) {
       . $push . (_provision_git_can_push(d()->repo_url) ? ': ' . dt('it makes the branch there.') : '');
   }
   drush_shell_cd_and_exec($git_path, 'git -c core.fileMode=false update-index -q --refresh');
-  if (drush_get_option('reset') != TRUE || drush_shell_cd_and_exec($git_path, 'git -c core.fileMode=false diff-index --quiet HEAD --')) {
+  if (drush_get_option('reset') != TRUE || drush_shell_cd_and_exec($git_path, 'git -c core.fileMode=false diff-index --quiet --ignore-submodules=none HEAD --')) {
     return '';
   }
   list($remote, $merge) = _provision_git_follows($git_path, $ref);
@@ -81,7 +81,7 @@ function _provision_git_follows($git_path, $branch) {
  * That the repository has a branch no more.
  */
 function _provision_git_gone_words($branch, $merge) {
-  return dt('The branch !ref follows !there, and the repository has no such branch any more, so there is nothing to pull. Run Git checkout with the name of another branch.', array('!ref' => $branch, '!there' => preg_replace('#^refs/heads/#', '', $merge)));
+  return dt('The branch !ref follows !there, and the repository has no such branch any more, so there is nothing to pull. Run Git checkout with the name of another branch, and with "Run git reset --hard before checkout?" unchecked, as it throws your changes away.', array('!ref' => $branch, '!there' => preg_replace('#^refs/heads/#', '', $merge)));
 }
 
 /**
@@ -93,7 +93,7 @@ function drush_provision_git_pull() {
 
   // Before anything is reset or put back. While a rebase or a merge is open the
   // reset at least takes the conflict marks out of the files.
-  if (_provision_git_open_work($repo_path) === '' && ($why = _provision_git_pull_refusal($repo_path)) !== '') {
+  if (!provision_git_open_work($repo_path . '/.git') && ($why = _provision_git_pull_refusal($repo_path)) !== '') {
     drush_set_error('DRUSH_PROVISION_GIT_PULL_FAILED', $why);
     _provision_git_update_git_meta_data();
     return;

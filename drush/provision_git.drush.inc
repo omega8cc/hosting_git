@@ -478,12 +478,7 @@ function _provision_git_sites_in($git_path) {
  * Whether a merge, a rebase or the like is open in a repository.
  */
 function _provision_git_is_merging($git_path) {
-  foreach (array('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply') as $name) {
-    if (file_exists($git_path . '/.git/' . $name)) {
-      return TRUE;
-    }
-  }
-  return FALSE;
+  return (bool) provision_git_open_work($git_path . '/.git');
 }
 
 /**
@@ -1306,22 +1301,16 @@ function _provision_git_where($git_path, $name = '') {
 }
 
 /**
- * What is open in a repository and how it is undone, or an empty string.
+ * That something is open in a repository, and how it is ended.
+ *
+ * @param array $open
+ *   What provision_git_open_work() found.
+ * @param string $kept
+ *   What the task has left as it was.
  */
-function _provision_git_open_work($git_path) {
-  $names = array(
-    'rebase-merge' => 'git rebase --abort',
-    'rebase-apply' => 'git rebase --abort',
-    'MERGE_HEAD' => 'git merge --abort',
-    'CHERRY_PICK_HEAD' => 'git cherry-pick --abort',
-    'REVERT_HEAD' => 'git revert --abort',
-  );
-  foreach ($names as $name => $undo) {
-    if (file_exists($git_path . '/.git/' . $name)) {
-      return $undo;
-    }
-  }
-  return '';
+function _provision_git_open_words($open, $kept) {
+  return dt('A !kind is open in this repository.', array('!kind' => $open[0])) . ' ' . $kept . ' '
+    . dt('Finish it on the command line, or undo it there with "!undo". Do not start a new branch now: that would leave it half way.', array('!undo' => $open[1]));
 }
 
 /**
@@ -1337,8 +1326,7 @@ function _provision_git_can_push($git_url) {
 /**
  * Why nothing can be committed where the code stands, or an empty string.
  *
- * A commit on no branch is on nothing that is kept: the next checkout of a
- * branch takes it off the disk, and it can never be pushed.
+ * A commit on no branch is on nothing that is kept, and it can never be pushed.
  *
  * @param string $git_path
  *   The top folder of the repository.
@@ -1355,9 +1343,8 @@ function _provision_git_commit_refusal($git_path, $git_url, $name, $platform = '
     return '';
   }
   $kept = $platform === '' ? dt('Nothing was committed, and your files are as they were.') : dt('Nothing was updated.');
-  if (($undo = _provision_git_open_work($git_path)) !== '') {
-    return dt('A merge or a rebase is open in this repository, and Git stands on no branch meanwhile.') . ' ' . $kept . ' '
-      . dt('Finish it on the command line, or undo it there with "!undo". Do not start a new branch now: that would leave it half way.', array('!undo' => $undo));
+  if ($open = provision_git_open_work($git_path . '/.git')) {
+    return _provision_git_open_words($open, $kept);
   }
   list($type, $ref) = _provision_git_where($git_path, $name);
   if ($type === '') {
@@ -1366,7 +1353,7 @@ function _provision_git_commit_refusal($git_path, $git_url, $name, $platform = '
   $code = $platform === '' ? dt('The code') : dt('The code of the platform !name', array('!name' => $platform));
   $words = $type === 'tag' ? dt('!code stands on the tag !ref and on no branch', array('!code' => $code, '!ref' => $ref))
     : dt('!code stands on the commit !ref, which has no tag, and on no branch', array('!code' => $code, '!ref' => $ref));
-  $words .= ': ' . dt('a commit here would be lost at the next Git checkout.') . ' ' . $kept . ' '
+  $words .= ': ' . dt('a commit here would belong to nothing and could not be pushed.') . ' ' . $kept . ' '
     . ($platform === '' ? dt('Run Git checkout first') : dt('Run Git checkout on the platform first')) . ': ';
   if (_provision_git_can_push($git_url)) {
     $words .= dt('type a new name, check "Create a new branch." and "Push the new branch.", and leave "Run git reset --hard before checkout?" unchecked, as it throws your changes away. Then run this task again.');
@@ -1392,9 +1379,9 @@ function _provision_git_no_push_words() {
  *   Its number, an empty string when there is no such branch, or FALSE when the
  *   repository did not answer: drush_shell_exec_output() has why.
  */
-function _provision_git_remote_commit($git_path, $remote, $ref) {
+function _provision_git_remote_commit($git_path, $remote, $ref, $variables = array()) {
   // Without a line for it, it is not there: this ends well either way.
-  if (!drush_shell_cd_and_exec($git_path, 'git ls-remote -- ' . provision_git_quote($remote) . ' ' . provision_git_quote($ref))) {
+  if (!_provision_git_exec_with($git_path, 'git ls-remote -- ' . provision_git_quote($remote) . ' ' . provision_git_quote($ref), $variables)) {
     return FALSE;
   }
   foreach (drush_shell_exec_output() as $line) {
@@ -1411,31 +1398,51 @@ function _provision_git_remote_commit($git_path, $remote, $ref) {
  * One with a counterpart goes by a plain "git push", as Git is set up. One
  * without is made in the repository under its own name, when there is none of
  * that name yet: somebody else's is never moved.
+ *
+ * @param bool $can
+ *   FALSE when the address has no password in it. The account's Git may have a
+ *   way in of its own, so it is tried once, and Git is told not to wait for
+ *   somebody who types. That it did not work is then no error.
  */
-function _provision_git_push_branch($git_path) {
+function _provision_git_push_branch($git_path, $can = TRUE) {
+  $variables = $can ? array() : array('GIT_TERMINAL_PROMPT' => '0');
   $branch = _provision_git_answer($git_path, 'git symbolic-ref -q HEAD', '#^refs/heads/(\S+)\z#');
   $set = $branch === '';
   foreach (array("branch.$branch.merge", "branch.$branch.pushRemote", 'remote.pushDefault') as $name) {
     $set = $set || _provision_git_answer($git_path, 'git config --get ' . provision_git_quote($name), '/^(.+)\z/') !== '';
   }
   if ($set || _provision_git_answer($git_path, 'git config --get remote.origin.url', '/^(.+)\z/') === '') {
-    provision_process('git push', $git_path, 'Pushing code to remote repository...');
+    _provision_git_push($git_path, 'git push', $can, $variables);
     return;
   }
 
   $ref = "refs/heads/$branch";
-  $there = _provision_git_remote_commit($git_path, 'origin', $ref);
+  $there = _provision_git_remote_commit($git_path, 'origin', $ref, $variables);
+  if ($there === FALSE && !$can) {
+    drush_log(_provision_git_no_push_words() . "\n" . implode("\n", drush_shell_exec_output()), 'warning');
+    return;
+  }
   if ($there === FALSE) {
     drush_set_error('DRUSH_PROVISION_GIT_PUSH_FAILED', dt("The repository did not answer, so nothing was pushed. The branch !branch and its commits are on this server.\n!errors", array('!branch' => $branch, '!errors' => implode("\n", drush_shell_exec_output()))));
     return;
   }
   if ($there !== '' && $there !== _provision_git_answer($git_path, 'git rev-parse -q --verify HEAD', '/^([0-9a-f]{40,64})\z/')) {
-    drush_set_error('DRUSH_PROVISION_GIT_PUSH_FAILED', dt('The repository has a branch !branch already, on another commit, and the one on this server does not follow it. Nothing was pushed, and your commits are on this server. Run Git checkout with another name, and check "Create a new branch." and "Push the new branch.".', array('!branch' => $branch)));
+    drush_set_error('DRUSH_PROVISION_GIT_PUSH_FAILED', dt('The repository has a branch !branch already, on another commit, and the one on this server does not follow it. Nothing was pushed, and your commits are on this server. Run Git checkout with another name, with "Create a new branch." and "Push the new branch." checked and "Run git reset --hard before checkout?" unchecked, as it throws your changes away.', array('!branch' => $branch)));
     return;
   }
   drush_log($there === '' ? dt('The branch !branch is not in the repository yet: it is made there.', array('!branch' => $branch)) : dt('The branch !branch is in the repository already, on this commit: the one on this server follows it from now on.', array('!branch' => $branch)), 'ok');
   // By its full name: a tag can have the same one.
-  provision_process('git push --set-upstream origin ' . provision_git_quote($ref), $git_path, 'Pushing code to remote repository...');
+  _provision_git_push($git_path, 'git push --set-upstream origin ' . provision_git_quote($ref), $can, $variables);
+}
+
+/**
+ * One push. Where the panel has no way in it is known of, a failure is a warning.
+ */
+function _provision_git_push($git_path, $command, $can, $variables) {
+  $said = provision_process($command, $git_path, 'Pushing code to remote repository...', $variables, TRUE, NULL, $can);
+  if (!$can && !drush_get_context('provision_process_result')->isSuccessful()) {
+    drush_log(_provision_git_no_push_words() . "\n" . $said, 'warning');
+  }
 }
 
 /**

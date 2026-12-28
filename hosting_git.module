@@ -398,21 +398,22 @@ function _hosting_git_repository($node) {
  *
  * @return string|bool|null
  *   FALSE when it stands on no branch. NULL when that cannot be told here, or
- *   when a rebase or a merge is open: then a task has to find out.
+ *   when something is open half way: then a task has to find out.
  */
 function hosting_git_branch($node) {
   $git = _hosting_git_repository($node) . '/.git/';
-  if (!@is_file($git . 'HEAD')) {
+  // A link leads to the file of the branch, whose name is not in it.
+  if (!@is_file($git . 'HEAD') || @is_link($git . 'HEAD')) {
     return NULL;
   }
   $head = (string) @file_get_contents($git . 'HEAD', FALSE, NULL, 0, 1024);
   if (preg_match('#^ref: refs/heads/(\S+)\s*\z#', $head, $match)) {
-    return $match[1];
+    // Git writes this name for all when it keeps its branches in a table.
+    return $match[1] === '.invalid' ? NULL : $match[1];
   }
-  foreach (array('rebase-merge', 'rebase-apply', 'MERGE_HEAD') as $open) {
-    if (@file_exists($git . $open)) {
-      return NULL;
-    }
+  _hosting_git_load_rules();
+  if (provision_git_open_work($git)) {
+    return NULL;
   }
   return preg_match('/^[0-9a-f]{40,64}\s*\z/', $head) ? FALSE : NULL;
 }
@@ -422,11 +423,13 @@ function hosting_git_branch($node) {
  * an empty string. Safe HTML.
  *
  * The task finds out by itself when it runs; this is for who opens its form.
+ * While something is open the way out is another one, and the task names it.
  */
 function hosting_git_no_branch_words($node) {
   $branch = hosting_git_branch($node);
   $type = isset($node->git['git_ref_type']) ? $node->git['git_ref_type'] : '';
-  if (is_string($branch) || ($branch === NULL && !in_array($type, array('tag', 'commit'), TRUE))) {
+  if (is_string($branch) || ($branch === NULL
+    && (!in_array($type, array('tag', 'commit'), TRUE) || provision_git_open_work(_hosting_git_repository($node) . '/.git')))) {
     return '';
   }
   if ($type === 'tag') {

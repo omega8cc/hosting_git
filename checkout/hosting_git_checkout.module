@@ -67,13 +67,23 @@ function hosting_task_git_checkout_form($node) {
     '#default_value' => isset($_GET['checkout_git_ref'])? $_GET['checkout_git_ref']: '',
   );
 
+  // Off for a new branch, which the form opens for: the reset would only throw
+  // changes away. On no branch it stays off for any other checkout as well.
   $form['reset_hard'] = array(
     '#title' => t('Run <code>git reset --hard</code> before checkout?'),
-    '#description' => t('Revert all uncommitted changes before creating or changing the branch. Not needed for a new branch: that keeps your changes.'),
+    '#description' => t('Revert all uncommitted changes before changing the branch. A new branch keeps them and needs no reset.'),
     '#type' => 'checkbox',
-    // Off where a new branch is what the form is opened for.
-    '#default_value' => !isset($_GET['create']) && hosting_git_no_branch_words($node) === '',
+    '#default_value' => FALSE,
   );
+  if (hosting_git_no_branch_words($node) === '') {
+    $form['reset_hard']['#states'] = array(
+      'checked' => array(
+        ':input[name="parameters[branch]"]' => array(
+          'checked' => FALSE,
+        ),
+      ),
+    );
+  }
 
   $form['branch'] = array(
     '#title' => t('Create a new branch.'),
@@ -122,6 +132,7 @@ function hosting_git_checkout_form_alter(&$form, &$form_state, $form_id) {
       $form['parameters']['git_ref']['#description'] = t('Enter the desired name of the new git branch.');
       $form['parameters']['git_ref']['#attributes']['placeholder'] = t('new-branch-1');
       $form['parameters']['branch']['#type'] = 'value';
+      unset($form['parameters']['reset_hard']['#states']);
       $form['parameters']['current_git_ref']['#description'] = t('The created git branch will be branched from this git reference.');
 
     }
