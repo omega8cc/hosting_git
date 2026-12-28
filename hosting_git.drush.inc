@@ -33,6 +33,9 @@ function drush_hosting_git_pre_hosting_task($task) {
       // Pass the option provision_git expects.
       $task->options['reset'] = TRUE;
     }
+    if (!empty($task->task_args['automatic'])) {
+      $task->options['automatic'] = 1;
+    }
     if (!empty($task->task_args['git_ref'])) {
       // Pass the option provision_git expects.
       $task->args[] = $task->task_args['git_ref'];

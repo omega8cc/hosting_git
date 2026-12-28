@@ -412,7 +412,8 @@ function _hosting_git_pull_add_task($nid) {
     lock_release($lock);
     return HOSTING_GIT_WEBHOOK_STATUS_WAITING;
   }
-  $task = hosting_add_task($nid, 'git-pull', array('reset_hard' => TRUE));
+  // The backend takes a rest where a pull has failed; a person's own always tries.
+  $task = hosting_add_task($nid, 'git-pull', array('reset_hard' => TRUE, 'automatic' => TRUE));
   if (!empty($task->nid)) {
     db_update('hosting_git_pull')
       ->fields(array('last_pull' => REQUEST_TIME))

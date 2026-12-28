@@ -871,15 +871,24 @@ function _provision_git_held($git_path, $file, $folders) {
  *   The paths, or FALSE when the command failed and an error was set.
  */
 function _provision_git_paths($git_path, $command) {
+  $names = _provision_git_names($git_path, $command);
+  return $names !== FALSE ? $names : drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt("Git could not list the files.\n!errors", array('!errors' => implode("\n", drush_shell_exec_output()))));
+}
+
+/**
+ * The same, or FALSE, for a list a task can do without.
+ */
+function _provision_git_names($git_path, $command) {
   // Through a file: the output of a command comes back as lines, and a line
   // loses the blanks at the end of a name. In braces, so that what git says
   // beside the list stays out of the file; BOA's websh runs no git in a
   // subshell.
   $list = drush_tempnam('provision_git_');
   if (!drush_shell_cd_and_exec($git_path, '{ ' . $command . ' > ' . provision_git_quote($list) . '; }')) {
-    return drush_set_error('DRUSH_PROVISION_GIT_COMMIT_FAILED', dt("Git could not list the files.\n!errors", array('!errors' => implode("\n", drush_shell_exec_output()))));
+    return FALSE;
   }
-  return array_filter(explode("\0", (string) file_get_contents($list)), 'strlen');
+  $names = @file_get_contents($list);
+  return $names === FALSE ? FALSE : array_filter(explode("\0", $names), 'strlen');
 }
 
 /**
