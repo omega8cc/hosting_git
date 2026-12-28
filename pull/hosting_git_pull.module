@@ -229,22 +229,31 @@ function hosting_git_pull_form_alter(&$form, &$form_state, $form_id) {
         '_target' => 'blank',
       ),
     ));
-    $items[] = t('Leave empty to allow access from any IP address.');
+    $items[] = t('An empty list lets every IP address call.');
     $form['pullhook']['hosting_git_pull_webhook_ip_acl']['#description'] = theme('item_list', array('items' => $items));
 
-    $form['#submit'][] = 'hosting_git_pull_settings_form_submit';
+    if (variable_get('hosting_git_pull_webhook_ip_acl', NULL) !== NULL) {
+      $form['pullhook']['hosting_git_pull_own_list'] = array(
+        '#type' => 'checkbox',
+        '#title' => t("Take the panel's own list again"),
+        '#description' => t('Removes the list above, with all that was added to it, and puts back the one the panel comes with.'),
+        '#default_value' => FALSE,
+      );
+    }
+
+    // Before Drupal's own, which stores what is left in the values.
+    array_unshift($form['#submit'], 'hosting_git_pull_settings_form_submit');
   }
 }
 
 function hosting_git_pull_settings_form_submit(&$form, &$form_state) {
-  $list = $form_state['values']['hosting_git_pull_webhook_ip_acl'];
+  $values = &$form_state['values'];
   // The list as it comes is not stored: a stored one hides a newer one.
-  if (_hosting_git_pull_is_shipped_ip_acl($list)) {
+  if (!empty($values['hosting_git_pull_own_list']) || _hosting_git_pull_is_shipped_ip_acl($values['hosting_git_pull_webhook_ip_acl'])) {
     variable_del('hosting_git_pull_webhook_ip_acl');
+    unset($values['hosting_git_pull_webhook_ip_acl']);
   }
-  else {
-    variable_set('hosting_git_pull_webhook_ip_acl', $list);
-  }
+  unset($values['hosting_git_pull_own_list']);
 }
 
 /**

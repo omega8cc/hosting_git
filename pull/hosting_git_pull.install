@@ -146,8 +146,9 @@ function hosting_git_pull_update_7302() {
 }
 
 /**
- * Bring a stored list of the addresses that may call the webhook up to date with
- * GitHub and Bitbucket. What a host added stays.
+ * Bring a stored list of the addresses that may call the webhook up to date: of
+ * GitHub and Bitbucket, the one with a line on it gets the ranges it lacks. What
+ * a host added stays.
  */
 function hosting_git_pull_update_7303() {
   $stored = variable_get('hosting_git_pull_webhook_ip_acl', NULL);
@@ -173,9 +174,11 @@ function hosting_git_pull_update_7303() {
  * A stored list with what is new at the services it has, without what the module
  * no longer ships.
  *
- * A host's own lines stay, and so do the notes behind an address. A service that
- * was taken off the list whole does not come back, and an empty list, which lets
- * everybody call, stays empty.
+ * A host's own lines stay, and so do the notes behind an address. The list has a
+ * service while a line lies inside one of its ranges: one that was taken off
+ * whole does not come back, and an empty list, which lets everybody call, stays
+ * empty. A range that stands there behind a # is refused, and nothing that
+ * overlaps it is added.
  *
  * @param string $stored
  *   The list, one address or range on a line.
@@ -193,18 +196,22 @@ function _hosting_git_pull_refresh_ip_acl($stored, $new, $old) {
   $known = array_merge_recursive(hosting_git_pull_service_ips(), $old);
   $lines = array();
   $has = array();
+  $refused = array();
   foreach (explode("\n", rtrim($stored)) as $line) {
     $gone = FALSE;
     foreach ($known as $service => $ips) {
       foreach ($ips as $ip) {
-        if (_hosting_git_pull_ip_covers($ip, $line) || _hosting_git_pull_ip_covers($line, $ip)) {
+        if (_hosting_git_pull_ip_covers($ip, $line)) {
           $has[$service] = TRUE;
         }
       }
       $gone = $gone || (isset($old[$service]) && in_array(trim($line), $old[$service], TRUE));
     }
+    if (preg_match('/^\s*#[\s#]*(.+)/', $line, $match) && _hosting_git_pull_ip_parts($match[1])) {
+      $refused[] = $match[1];
+    }
     // The module's own list had two ranges twice.
-    $twice = in_array($line, $lines, TRUE) && _hosting_git_pull_ip_parts($line);
+    $twice = _hosting_git_pull_ip_parts($line) && in_array(trim($line), array_map('trim', $lines), TRUE);
     if (!$gone && !$twice) {
       $lines[] = $line;
     }
@@ -215,6 +222,9 @@ function _hosting_git_pull_refresh_ip_acl($stored, $new, $old) {
       $there = FALSE;
       foreach ($lines as $line) {
         $there = $there || _hosting_git_pull_ip_covers($line, $ip);
+      }
+      foreach ($refused as $range) {
+        $there = $there || _hosting_git_pull_ip_covers($range, $ip) || _hosting_git_pull_ip_covers($ip, $range);
       }
       if (!$there) {
         $lines[] = $ip . ' ' . $service;
@@ -245,8 +255,9 @@ function _hosting_git_pull_ip_parts($line) {
   $words = preg_split('/[\s#,;]+/', trim($line));
   $parts = explode('/', $words[0], 2);
   $net = @inet_pton($parts[0]);
-  if ($net === FALSE || (isset($parts[1]) && !ctype_digit($parts[1]))) {
+  $bits = 8 * strlen($net);
+  if ($net === FALSE || (isset($parts[1]) && (!ctype_digit($parts[1]) || $parts[1] > $bits))) {
     return FALSE;
   }
-  return array($parts[0], isset($parts[1]) ? (int) $parts[1] : 8 * strlen($net));
+  return array($parts[0], isset($parts[1]) ? (int) $parts[1] : $bits);
 }
