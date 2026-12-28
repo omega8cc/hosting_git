@@ -987,6 +987,29 @@ function _provision_git_commit($git_path, $git_url, $chosen = TRUE) {
 }
 
 /**
+ * Reset a repository that has folders Git cannot enter.
+ *
+ * The lock of a codebase's own Drush closes three. "git reset --hard" stops at the
+ * first of them, with every file behind it as it was. What Git cannot see it
+ * takes for unchanged here, so the folders stay closed and are not touched.
+ */
+function _provision_git_reset_beside($git_path) {
+  if (!drush_shell_cd_and_exec($git_path, 'git reset -q')) {
+    return FALSE;
+  }
+  $changed = _provision_git_paths($git_path, 'git -c core.fileMode=false diff-files --name-only --ignore-submodules=dirty -z');
+  if ($changed === FALSE) {
+    return FALSE;
+  }
+  foreach (array_chunk($changed, 200) as $files) {
+    if (!drush_shell_cd_and_exec($git_path, 'git --literal-pathspecs checkout -- ' . implode(' ', array_map('provision_git_quote', $files)))) {
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+/**
  * Implements the provision-git-reset command.
  */
 function drush_provision_git_reset() {
@@ -994,7 +1017,12 @@ function drush_provision_git_reset() {
   $target = d()->name;
 
   // Call git reset --hard which resets to the last pulled commit
-  if (drush_shell_cd_and_exec($repo_path, 'git reset --hard')) {
+  $done = drush_shell_cd_and_exec($repo_path, 'git reset --hard');
+  $said = $done ? '' : implode("\n", drush_shell_exec_output());
+  if (!$done && !_provision_git_reset_beside($repo_path)) {
+    drush_log(dt("Git could not reset !path.\n!errors", array('!path' => $repo_path, '!errors' => $said)), 'warning');
+  }
+  else {
     drush_log(dt('Git repository reset.'), 'ok');
     if (file_exists($repo_path . '/.gitmodules')) {
       if (drush_shell_cd_and_exec($repo_path, 'git submodule foreach \'git reset --hard\'')) {
