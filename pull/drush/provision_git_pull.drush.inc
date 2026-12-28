@@ -296,17 +296,16 @@ function _provision_git_pull_undo($git_path, $was, $force) {
   if ($why !== '') {
     return dt('The pull stopped half way in !path, and this task did not bring it back whole.', array('!path' => $git_path)) . ' ' . $why;
   }
-  $stands = dt('The code is on the branch !branch again, on the commit it stood on.', array('!branch' => $was['branch'])) . ' ';
+  $stands = $force || $aside || $outside !== array()
+    ? dt('The code is on the branch !branch again, on the commit it stood on.', array('!branch' => $was['branch']))
+    : dt('The code is on the branch !branch again, as it was.', array('!branch' => $was['branch']));
   if ($force) {
-    $stands .= dt('Changes that were not committed were thrown away by the reset before the pull.');
+    $stands .= ' ' . dt('Changes that were not committed were thrown away by the reset before the pull.');
   }
-  elseif ($aside) {
-    $stands .= dt('Changes that were not committed are on Git\'s stash list: "git stash pop" on the command line brings them.');
+  if ($aside) {
+    $stands .= ' ' . dt('What Git had put aside of them is on its stash list: "git stash pop" on the command line brings it.');
   }
-  elseif ($outside === array()) {
-    $stands = dt('The code is on the branch !branch again, as it was.', array('!branch' => $was['branch']));
-  }
-  $stands = rtrim($stands) . _provision_git_outside_words($git_path, $outside, $theirs);
+  $stands .= _provision_git_outside_words($git_path, $outside, $theirs);
   _provision_git_pull_keep($git_path, $was, $theirs, $commit, $files);
   if (!$files) {
     return dt('Git stopped while it put the commits of this server on top of the new code, though no file has met. The pull was undone.') . ' ' . $stands . ' ' . dt("Git's own reason is below.");
@@ -387,14 +386,18 @@ function _provision_git_undo_rebase($git_path, $was, &$aside = FALSE, $keep = ar
   // What Git has not in its index it leaves on the disk. The index is put back
   // when the undo holds back: somebody may go on with the rebase.
   $index = $git_path . '/.git/index';
-  $copy = $keep && @copy($index, $index . '.panel');
+  $copy = $keep ? @tempnam($git_path . '/.git', 'panel-') : FALSE;
+  if ($copy && !@copy($index, $copy)) {
+    @unlink($copy);
+    $copy = FALSE;
+  }
   foreach ($copy ? array_chunk($keep, 200) : array() as $some) {
     drush_shell_cd_and_exec($git_path, 'git update-index --force-remove -- ' . implode(' ', array_map('provision_git_quote', $some)));
   }
   $done = drush_shell_cd_and_exec($git_path, 'git -c core.fileMode=false reset --merge ' . $was['commit']);
   $said = implode("\n", drush_shell_exec_output());
   if ($copy) {
-    $done ? @unlink($index . '.panel') : @rename($index . '.panel', $index);
+    $done ? @unlink($copy) : @rename($copy, $index);
   }
   if (!$done) {
     return dt('Git held back, most likely as a file was changed here since the pull began; its own reason is below. On the command line, "git rebase --abort" undoes the pull, and it throws away what has changed here since then: keep a copy of that first. Or ask your host.') . "\n" . $said;
