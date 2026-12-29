@@ -267,7 +267,7 @@ function _provision_git_pull_free($git_path, $open) {
   );
   $by = _provision_git_rebase_of($git_path);
   if (!in_array($by, array('panel', 'pull'), TRUE)) {
-    return dt('A rebase is open in this repository, and it was not begun by a pull of the panel.') . $kept . "\n" . _provision_git_open_way_out($git_path, $open);
+    return ($by === '' ? dt('A rebase is open in this repository, and Git has kept no log of who began it.') : dt('A rebase is open in this repository, and it was not begun by a pull of the panel.')) . $kept . "\n" . _provision_git_open_way_out($git_path, $open);
   }
   $lines = drush_shell_cd_and_exec($git_path, 'git reflog show --format=%gs HEAD --') ? drush_shell_exec_output() : array();
   $since = array();
