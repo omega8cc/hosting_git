@@ -28,7 +28,7 @@ function provision_git_pull_drush_command() {
       'reset' => 'Resets any working tree changes that would block a rebase.  USE WITH CAUTION',
       'repo_path' => 'Optional: force a repository path. Defaults to the site or platform dir.',
       'force_repo_path_as_toplevel' => 'Stop Git from looking in parent directories. Defaults to FALSE.',
-      'automatic' => 'No person has asked for this pull: it takes a rest where the last one has failed.',
+      'automatic' => 'No person has asked for this pull: it takes a rest where the last one has failed, and ends no rebase an older one has left open.',
     ),
     'aliases' => array('pull'),
   );
@@ -105,7 +105,8 @@ function _provision_git_gone_words($branch, $merge) {
  * Implements the provision-git-pull command.
  *
  * In this order:
- * 1. what was open before: it is never ended here;
+ * 1. what was open before: only what an older pull has left is ended, and only for
+ *    a person who asks with "Force";
  * 2. whether the pull can work, asked before anything is reset;
  * 3. whether the same two commits have met before, or have failed within the hour;
  * 4. the reset, or what BOA had changed put back;
@@ -120,8 +121,16 @@ function drush_provision_git_pull() {
   $force = drush_get_option('reset') == TRUE;
 
   $before = provision_git_open_work($repo_path . '/.git');
-  $why = $before ? _provision_git_pull_open_refusal($repo_path, $before) : _provision_git_pull_refusal($repo_path);
-  if (!$before && $why === '') {
+  $freed = FALSE;
+  if ($before && $before[0] === 'rebase' && $force && !drush_get_option('automatic')) {
+    $why = _provision_git_pull_free($repo_path, $before);
+    $freed = $why === '';
+    $before = $freed ? array() : $before;
+  }
+  else {
+    $why = $before ? _provision_git_pull_open_refusal($repo_path, $before) : _provision_git_pull_refusal($repo_path);
+  }
+  if (!$before && !$freed && $why === '') {
     $why = _provision_git_pull_met_before($repo_path);
   }
   if ($why !== '') {
@@ -175,6 +184,9 @@ function drush_provision_git_pull() {
       $words = _provision_git_pull_undo($repo_path, $was, $force);
       // Git's advice is for the rebase it left open, with an abort in it.
       $said = preg_replace('/^hint:.*\n?/m', '', $said);
+      if ($freed) {
+        $words = dt('An older pull had stopped half way here, and the site showed the pushed code of that day. It runs the commit of this server again, and no longer that code.') . "\n" . $words;
+      }
     }
     elseif ($open) {
       $words = dt('What is open in this repository was not there before the pull. It was left alone, as Git does not show it to be the rebase of this pull.') . ' ' . _provision_git_open_way_out($repo_path, $open);
@@ -236,6 +248,66 @@ function _provision_git_pull_began($git_path, $open, $was, $action) {
     && _provision_git_rebase_part($git_path, 'orig-head') === $was['commit']
     && _provision_git_rebase_part($git_path, 'head-name') === 'refs/heads/' . $was['branch']
     && _provision_git_answer($git_path, 'git reflog show --format=%gs HEAD --', '/^(' . preg_quote($action, '/') . ' \(start\)):/') !== '';
+}
+
+/**
+ * End the rebase that an older pull of the panel has left open.
+ *
+ * Only where nothing was done in it since that pull stopped: to undo it would
+ * take away what somebody has made there, or put on the branch.
+ *
+ * @return string
+ *   Why it was not ended, or an empty string when the code is on its branch.
+ */
+function _provision_git_pull_free($git_path, $open) {
+  $kept = ' ' . dt('Nothing was changed.');
+  $from = array(
+    'branch' => preg_replace('#^refs/heads/#', '', _provision_git_rebase_part($git_path, 'head-name')),
+    'commit' => _provision_git_rebase_part($git_path, 'orig-head'),
+  );
+  $by = _provision_git_rebase_of($git_path);
+  if (!in_array($by, array('panel', 'pull'), TRUE)) {
+    return dt('A rebase is open in this repository, and it was not begun by a pull of the panel.') . $kept . "\n" . _provision_git_open_way_out($git_path, $open);
+  }
+  $lines = drush_shell_cd_and_exec($git_path, 'git reflog show --format=%gs HEAD --') ? drush_shell_exec_output() : array();
+  $since = array();
+  foreach ($lines as $line) {
+    if (preg_match('/^[^:]*\(start\):/', $line)) {
+      break;
+    }
+    $since[] = $line;
+  }
+  if (_provision_git_answer($git_path, 'git symbolic-ref -q HEAD', '#^(refs/heads/\S+)\z#') !== '' || preg_grep('/^(?:' . PROVISION_GIT_PULL_ACTION . ' \S+|pull --rebase) \(pick\):/', $since, PREG_GREP_INVERT)
+    || $from['commit'] === '' || _provision_git_answer($git_path, 'git rev-parse -q --verify ' . provision_git_quote('refs/heads/' . $from['branch']), '/^([0-9a-f]{40,64})\z/') !== $from['commit']) {
+    return dt('A pull has stopped half way in this repository, and something was done there since, so this task does not undo it.') . $kept . "\n" . _provision_git_open_way_out($git_path, $open);
+  }
+  $follows = _provision_git_follows($git_path, $from['branch']);
+  $there = $follows ? _provision_git_remote_commit($git_path, $follows[0], $follows[1]) : '';
+  if ($there === FALSE) {
+    return dt('The repository did not answer, so the pull that has stopped half way here was not undone.') . $kept . "\n" . implode("\n", drush_shell_exec_output());
+  }
+  if ($there === '') {
+    return dt('A pull has stopped half way here, and its branch !branch follows none that the repository has.', array('!branch' => $from['branch'])) . $kept . "\n" . _provision_git_open_way_out($git_path, $open);
+  }
+  provision_backend_invoke(d()->name, 'provision-git-reset');
+  drush_set_option('git_pull_touched', 1);
+  $theirs = _provision_git_rebase_part($git_path, 'onto');
+  $why = _provision_git_undo_rebase($git_path, $from);
+  if ($why !== '') {
+    return dt('A pull has stopped half way in !path, and this task did not bring it back whole.', array('!path' => $git_path)) . ' ' . $why;
+  }
+  // Nobody has noted what lay outside Git before that pull. Git writes only over
+  // what it is told to ignore, so these are the files the undo has taken away.
+  $ignored = preg_match('/^[0-9a-f]{40,64}\z/', $theirs) ? _provision_git_names($git_path, 'git diff --name-only --no-renames --diff-filter=A -z ' . $from['commit'] . ' ' . $theirs . ' --') : FALSE;
+  if ($ignored) {
+    $list = drush_tempnam('provision_git_');
+    file_put_contents($list, implode("\0", $ignored) . "\0");
+    $ignored = _provision_git_names($git_path, 'git check-ignore --no-index -z --stdin < ' . provision_git_quote($list));
+    // That none is ignored is no success for Git, and says nothing.
+    $ignored = $ignored === FALSE && !drush_shell_exec_output() ? array() : $ignored;
+  }
+  drush_log(dt('A pull that had stopped half way here was undone: the code is on the branch !branch again.', array('!branch' => $from['branch'])) . _provision_git_outside_words($git_path, $ignored, $theirs), 'ok');
+  return '';
 }
 
 /**
